@@ -1,4 +1,4 @@
-﻿const $ = id => document.getElementById(id);
+const $ = id => document.getElementById(id);
 let dashboard = null;
 let currentSlot = 1;
 let currentScreen = "system";
@@ -196,7 +196,15 @@ function renderSystem() {
       const hint=slot.status==="connecting" ? (dashboard.last_check_message||"连接建立后将在这里显示节点地址与线路信息。") : (slot.error||"请进入节点配置，为这个代理选择可用节点。");
       details=`<div class="active-card-meta">${esc(hint)}</div>`;
     }
-    const note=slot.using_fallback ? `<div class="slot-note fallback">首选 ${esc(countryLabel(slot.preferred_country))} 暂无可用节点，当前临时使用备用地区；发现首选地区节点后会自动切回。</div>` : "";
+    const deg=slot.degradation||{};
+    let note="";
+    if(deg.tier==="abnormal"){
+      note=`<div class="slot-note fallback">当前地区暂无可用节点，正在等待节点池刷新后自动重连。</div>`;
+    }else if(deg.tier===3){
+      note=`<div class="slot-note fallback">可用节点不足，已允许重复使用已占用节点以保证连通；出现空闲节点后自动恢复独占。</div>`;
+    }else if(deg.tier||slot.using_fallback){
+      note=`<div class="slot-note fallback">${esc(deg.adjustment||"已临时降级使用其他节点")}；符合配置的节点恢复后会自动切回。</div>`;
+    }
     return `<article class="active-card ${slot.status}">
       <div class="active-card-info">
         <div class="active-card-icon">${slotStatusIcon(slot.status)}</div>

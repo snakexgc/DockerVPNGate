@@ -400,6 +400,9 @@ class Handler(BaseHTTPRequestHandler):
 
                 config = APP.update_ui_config(commit_slot)
                 slot = config["proxy_slots"][index]
+                # 用户主动保存配置：立即清除“等待节点刷新”状态，允许按新配置重新计算降级链
+                APP.proxy_slots_runtime[index]["waiting_node_refresh"] = False
+                APP.proxy_slots_runtime[index]["degraded_retry_at"] = 0.0
                 if not slot["enabled"]:
                     APP.stop_proxy_slot(index, "已在面板中停用")
                 else:

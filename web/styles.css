@@ -486,32 +486,25 @@ button,
   font-variant-numeric: tabular-nums;
 }
 
-.traffic-bubbles {
+.traffic-summary {
   position: relative;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 14px;
-  margin-top: 14px;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  margin-top: 12px;
 }
 
-.traffic-bubble {
+.traffic-summary span {
   min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--panel-soft);
-  color: var(--text);
-  font: 800 13px/1.35 var(--mono);
+  font: 800 14px/1.35 var(--mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
-.traffic-bubble.down { color: #0891b2; }
-.traffic-bubble.up { color: #7c3aed; }
-.traffic-bubble.total { color: #15803d; }
+.traffic-summary .down { color: #0891b2; }
+.traffic-summary .up { color: #7c3aed; }
+.traffic-summary .total { color: #15803d; }
 
 .proxy-grid {
   display: grid;

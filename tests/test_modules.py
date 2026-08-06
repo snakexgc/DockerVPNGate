@@ -298,6 +298,60 @@ class RegionNodePoolTests(unittest.TestCase):
             {"residential", "hosting-1", "hosting-2", "hosting-3"},
         )
 
+    def test_region_pool_fills_to_capacity_with_other_types_when_residential_scarce(self) -> None:
+        # 默认配额 10：本地区只有 3 个可用住宅节点，用本地区 7 个可用机房节点补足到 10，
+        # 且池内节点全部可用（不因住宅不足而留下空位或塞入不可用节点）
+        nodes = [
+            self.node(f"res{i}", "Japan", NODE_STATUS_AVAILABLE, 300 + i, ip_type="residential")
+            for i in range(3)
+        ] + [
+            self.node(f"host{i}", "Japan", NODE_STATUS_AVAILABLE, 10 + i)
+            for i in range(7)
+        ]
+        selected, _stats = vpngate_manager.merge_node_cache([], nodes, 10)
+        self.assertEqual(len(selected), 10)
+        self.assertTrue(all(node["probe_status"] == NODE_STATUS_AVAILABLE for node in selected))
+        self.assertEqual(
+            sum(1 for node in selected if node["ip_type"] in ("residential", "mobile")),
+            3,
+        )
+        self.assertEqual(
+            sum(1 for node in selected if node["ip_type"] == "hosting"),
+            7,
+        )
+
+    def test_region_pool_fills_fully_with_hosting_when_no_residential_available(self) -> None:
+        # 本地区没有任何可用住宅/移动节点时，池内全部使用本地区可用机房节点
+        nodes = [
+            self.node(f"host{i}", "Japan", NODE_STATUS_AVAILABLE, 10 + i)
+            for i in range(10)
+        ]
+        selected, _stats = vpngate_manager.merge_node_cache([], nodes, 10)
+        self.assertEqual(len(selected), 10)
+        self.assertEqual(
+            sum(1 for node in selected if node["ip_type"] in ("residential", "mobile")),
+            0,
+        )
+        self.assertTrue(all(node["probe_status"] == NODE_STATUS_AVAILABLE for node in selected))
+
+    def test_region_pool_keeps_all_available_nodes_then_fills_remaining(self) -> None:
+        # 可用节点不足时：先保留本地区全部可用节点（任意类型），
+        # 再用其他候选补足到配额，绝不因住宅/机房配额而淘汰可用节点
+        nodes = [
+            self.node("res-a", "Japan", NODE_STATUS_AVAILABLE, 300, ip_type="residential"),
+            self.node("res-b", "Japan", NODE_STATUS_AVAILABLE, 400, ip_type="residential"),
+            self.node("host-a", "Japan", NODE_STATUS_AVAILABLE, 20),
+            self.node("host-b", "Japan", NODE_STATUS_AVAILABLE, 30),
+        ] + [
+            self.node(f"down{i}", "Japan", NODE_STATUS_UNAVAILABLE) for i in range(6)
+        ]
+        selected, _stats = vpngate_manager.merge_node_cache([], nodes, 10)
+        self.assertEqual(len(selected), 10)
+        available_ids = {
+            node["id"] for node in selected if node["probe_status"] == NODE_STATUS_AVAILABLE
+        }
+        self.assertEqual(available_ids, {"res-a", "res-b", "host-a", "host-b"})
+
     def test_residential_above_half_competes_by_latency(self) -> None:
         nodes = [
             self.node("residential-fast", "Japan", NODE_STATUS_AVAILABLE, 10, ip_type="residential"),
@@ -1172,6 +1226,447 @@ class SchedulerTests(unittest.TestCase):
             vpngate_manager.initial_node_pool_test_done = old_done
             vpngate_manager.proxy_slots_runtime[0].clear()
             vpngate_manager.proxy_slots_runtime[0].update(old_runtime)
+
+    def test_auto_switch_degrades_region_plus_ip_type_to_region_only(self) -> None:
+        old_done = vpngate_manager.initial_node_pool_test_done
+        old_runtime = dict(vpngate_manager.proxy_slots_runtime[0])
+        try:
+            vpngate_manager.initial_node_pool_test_done = True
+            config = self._proxy_config()
+            config["proxy_slots"][0].update(
+                preferred_country="Japan",
+                routing_ip_type="residential",
+            )
+            vpngate_manager.proxy_slots_runtime[0].update(
+                process=None,
+                active_node_id="",
+                connecting=False,
+                switch_country="",
+                error="",
+            )
+            nodes = [
+                {
+                    "id": "japan-hosting-slow",
+                    "country": "Japan",
+                    "ip_type": "hosting",
+                    "probe_status": NODE_STATUS_AVAILABLE,
+                    "latency_ms": 80,
+                    "latency_source": vpngate_manager.LATENCY_SOURCE,
+                    "score": 100,
+                },
+                {
+                    "id": "japan-hosting-fast",
+                    "country": "Japan",
+                    "ip_type": "hosting",
+                    "probe_status": NODE_STATUS_AVAILABLE,
+                    "latency_ms": 20,
+                    "latency_source": vpngate_manager.LATENCY_SOURCE,
+                    "score": 100,
+                },
+            ]
+            with (
+                patch.object(vpngate_manager, "load_ui_config", return_value=config),
+                patch.object(vpngate_manager, "read_nodes", return_value=nodes),
+                patch.object(vpngate_manager, "slot_process_running", return_value=False),
+                patch.object(vpngate_manager, "connect_proxy_slot") as mocked_connect,
+            ):
+                vpngate_manager.ensure_proxy_slot(0)
+
+            # 地区内有节点但无匹配 IP 类型 → 降级为仅保留地区，选择地区内延迟最低节点
+            call_args = mocked_connect.call_args
+            self.assertEqual(call_args.args, (0, "japan-hosting-fast"))
+            self.assertEqual(call_args.kwargs.get("degradation", {}).get("tier"), 2)
+        finally:
+            vpngate_manager.initial_node_pool_test_done = old_done
+            vpngate_manager.proxy_slots_runtime[0].clear()
+            vpngate_manager.proxy_slots_runtime[0].update(old_runtime)
+
+    def test_auto_switch_enters_waiting_refresh_when_region_has_no_nodes(self) -> None:
+        old_done = vpngate_manager.initial_node_pool_test_done
+        old_runtime = dict(vpngate_manager.proxy_slots_runtime[0])
+        try:
+            vpngate_manager.initial_node_pool_test_done = True
+            config = self._proxy_config()
+            config["proxy_slots"][0].update(
+                preferred_country="Japan",
+                routing_ip_type="residential",
+            )
+            vpngate_manager.proxy_slots_runtime[0].update(
+                process=None,
+                active_node_id="",
+                connecting=False,
+                switch_country="",
+                error="",
+                waiting_node_refresh=False,
+                degraded_retry_at=0.0,
+            )
+            nodes = [
+                {
+                    "id": "canada-hosting",
+                    "country": "Canada",
+                    "ip_type": "hosting",
+                    "probe_status": NODE_STATUS_AVAILABLE,
+                    "latency_ms": 5,
+                    "latency_source": vpngate_manager.LATENCY_SOURCE,
+                    "score": 100,
+                },
+            ]
+            with (
+                patch.object(vpngate_manager, "load_ui_config", return_value=config),
+                patch.object(vpngate_manager, "read_nodes", return_value=nodes),
+                patch.object(vpngate_manager, "slot_process_running", return_value=False),
+                patch.object(vpngate_manager, "connect_proxy_slot") as mocked_connect,
+            ):
+                vpngate_manager.ensure_proxy_slot(0)
+
+            # 地区无任何节点时不得跨地区回退，进入等待节点刷新状态
+            mocked_connect.assert_not_called()
+            runtime = vpngate_manager.proxy_slots_runtime[0]
+            self.assertTrue(runtime["waiting_node_refresh"])
+            self.assertEqual(runtime["degradation"].get("tier"), "abnormal")
+            self.assertIn("等待节点刷新", runtime["error"])
+        finally:
+            vpngate_manager.initial_node_pool_test_done = old_done
+            vpngate_manager.proxy_slots_runtime[0].clear()
+            vpngate_manager.proxy_slots_runtime[0].update(old_runtime)
+
+    def test_auto_switch_abnormal_cooldown_skips_recompute(self) -> None:
+        old_done = vpngate_manager.initial_node_pool_test_done
+        old_runtime = dict(vpngate_manager.proxy_slots_runtime[0])
+        old_retry_seconds = vpngate_manager.DEGRADED_RETRY_SECONDS
+        try:
+            vpngate_manager.initial_node_pool_test_done = True
+            vpngate_manager.DEGRADED_RETRY_SECONDS = 3600
+            config = self._proxy_config()
+            config["proxy_slots"][0].update(preferred_country="Japan")
+            vpngate_manager.proxy_slots_runtime[0].update(
+                process=None,
+                active_node_id="",
+                connecting=False,
+                switch_country="",
+                error="地区 Japan 当前没有任何可用节点",
+                waiting_node_refresh=True,
+                degraded_retry_at=time.time(),
+            )
+            nodes = [
+                {
+                    "id": "canada-hosting",
+                    "country": "Canada",
+                    "ip_type": "hosting",
+                    "probe_status": NODE_STATUS_AVAILABLE,
+                    "latency_ms": 5,
+                    "latency_source": vpngate_manager.LATENCY_SOURCE,
+                    "score": 100,
+                },
+            ]
+            with (
+                patch.object(vpngate_manager, "load_ui_config", return_value=config),
+                patch.object(vpngate_manager, "read_nodes", return_value=nodes),
+                patch.object(vpngate_manager, "slot_process_running", return_value=False),
+                patch.object(vpngate_manager, "connect_proxy_slot") as mocked_connect,
+            ):
+                vpngate_manager.ensure_proxy_slot(0)
+
+            # 冷却期内不应重新计算降级链或发起连接
+            mocked_connect.assert_not_called()
+            self.assertTrue(vpngate_manager.proxy_slots_runtime[0]["waiting_node_refresh"])
+        finally:
+            vpngate_manager.initial_node_pool_test_done = old_done
+            vpngate_manager.DEGRADED_RETRY_SECONDS = old_retry_seconds
+            vpngate_manager.proxy_slots_runtime[0].clear()
+            vpngate_manager.proxy_slots_runtime[0].update(old_runtime)
+
+    def test_auto_switch_allows_shared_node_when_region_exhausted(self) -> None:
+        old_done = vpngate_manager.initial_node_pool_test_done
+        old_runtime = dict(vpngate_manager.proxy_slots_runtime[0])
+        try:
+            vpngate_manager.initial_node_pool_test_done = True
+            config = self._proxy_config()
+            config["proxy_slots"][0].update(
+                preferred_country="Japan",
+                routing_ip_type="residential",
+            )
+            vpngate_manager.proxy_slots_runtime[0].update(
+                process=None,
+                active_node_id="",
+                connecting=False,
+                switch_country="",
+                error="",
+            )
+            nodes = [
+                {
+                    "id": "used-japan-a",
+                    "country": "Japan",
+                    "ip_type": "residential",
+                    "probe_status": NODE_STATUS_AVAILABLE,
+                    "latency_ms": 10,
+                    "latency_source": vpngate_manager.LATENCY_SOURCE,
+                    "score": 100,
+                },
+                {
+                    "id": "used-japan-b",
+                    "country": "Japan",
+                    "ip_type": "hosting",
+                    "probe_status": NODE_STATUS_AVAILABLE,
+                    "latency_ms": 20,
+                    "latency_source": vpngate_manager.LATENCY_SOURCE,
+                    "score": 100,
+                },
+            ]
+            with (
+                patch.object(vpngate_manager, "load_ui_config", return_value=config),
+                patch.object(vpngate_manager, "read_nodes", return_value=nodes),
+                patch.object(vpngate_manager, "slot_process_running", return_value=False),
+                patch.object(vpngate_manager, "used_node_ids", return_value={"used-japan-a", "used-japan-b"}),
+                patch.object(vpngate_manager, "connect_proxy_slot") as mocked_connect,
+            ):
+                vpngate_manager.ensure_proxy_slot(0)
+
+            # 全部日本节点均被其他端口占用 → 降级三：允许重复连接
+            call_args = mocked_connect.call_args
+            self.assertEqual(call_args.args, (0, "used-japan-a"))
+            self.assertEqual(call_args.kwargs["allow_shared"], True)
+            self.assertEqual(call_args.kwargs["degradation"]["tier"], 3)
+        finally:
+            vpngate_manager.initial_node_pool_test_done = old_done
+            vpngate_manager.proxy_slots_runtime[0].clear()
+            vpngate_manager.proxy_slots_runtime[0].update(old_runtime)
+
+    def test_slot_connection_plan_records_each_degradation_step(self) -> None:
+        config = self._proxy_config()
+        config["proxy_slots"][0].update(
+            preferred_country="Japan",
+            routing_ip_type="residential",
+        )
+        nodes = [
+            {
+                "id": "canada-hosting",
+                "country": "Canada",
+                "ip_type": "hosting",
+                "probe_status": NODE_STATUS_AVAILABLE,
+                "latency_ms": 5,
+                "latency_source": vpngate_manager.LATENCY_SOURCE,
+                "score": 100,
+            },
+        ]
+        with (
+            patch.object(vpngate_manager, "load_ui_config", return_value=config),
+            patch.object(vpngate_manager, "read_nodes", return_value=nodes),
+            patch.object(vpngate_manager, "used_node_ids", return_value=set()),
+        ):
+            candidates, plan = vpngate_manager.slot_connection_plan(0, "Japan", nodes, config, "residential")
+
+        self.assertEqual(candidates, [])
+        self.assertEqual(plan["tier"], "abnormal")
+        self.assertEqual(plan["steps"][0]["tier"], 0)
+        self.assertEqual(plan["steps"][1]["tier"], 1)
+        self.assertEqual(plan["steps"][2]["tier"], 2)
+        self.assertEqual(plan["steps"][3]["tier"], 3)
+        self.assertIn("trigger", plan["steps"][0])
+        self.assertIn("adjustment", plan["steps"][1])
+
+    def test_slot_connection_plan_region_only_degrades_to_tier_two(self) -> None:
+        config = self._proxy_config()
+        config["proxy_slots"][0].update(
+            preferred_country="Japan",
+            routing_ip_type="residential",
+        )
+        nodes = [
+            {
+                "id": "japan-hosting",
+                "country": "Japan",
+                "ip_type": "hosting",
+                "probe_status": NODE_STATUS_AVAILABLE,
+                "latency_ms": 10,
+                "latency_source": vpngate_manager.LATENCY_SOURCE,
+                "score": 100,
+            },
+        ]
+        with (
+            patch.object(vpngate_manager, "load_ui_config", return_value=config),
+            patch.object(vpngate_manager, "read_nodes", return_value=nodes),
+            patch.object(vpngate_manager, "used_node_ids", return_value=set()),
+        ):
+            candidates, plan = vpngate_manager.slot_connection_plan(0, "Japan", nodes, config, "residential")
+
+        self.assertEqual([node["id"] for node in candidates], ["japan-hosting"])
+        self.assertEqual(plan["tier"], 2)
+
+    def test_ip_type_only_ignores_switch_country_and_selects_globally(self) -> None:
+        old_done = vpngate_manager.initial_node_pool_test_done
+        old_runtime = dict(vpngate_manager.proxy_slots_runtime[0])
+        try:
+            vpngate_manager.initial_node_pool_test_done = True
+            config = self._proxy_config()
+            config["proxy_slots"][0]["routing_ip_type"] = "residential"
+            vpngate_manager.proxy_slots_runtime[0].update(
+                process=None,
+                active_node_id="",
+                connecting=False,
+                switch_country="Canada",
+                error="",
+            )
+            nodes = [
+                {
+                    "id": "canada-hosting",
+                    "country": "Canada",
+                    "ip_type": "hosting",
+                    "probe_status": NODE_STATUS_AVAILABLE,
+                    "latency_ms": 30,
+                    "latency_source": vpngate_manager.LATENCY_SOURCE,
+                    "score": 100,
+                },
+                {
+                    "id": "japan-residential",
+                    "country": "Japan",
+                    "ip_type": "residential",
+                    "probe_status": NODE_STATUS_AVAILABLE,
+                    "latency_ms": 10,
+                    "latency_source": vpngate_manager.LATENCY_SOURCE,
+                    "score": 100,
+                },
+            ]
+            with (
+                patch.object(vpngate_manager, "load_ui_config", return_value=config),
+                patch.object(vpngate_manager, "read_nodes", return_value=nodes),
+                patch.object(vpngate_manager, "slot_process_running", return_value=False),
+                patch.object(vpngate_manager, "connect_proxy_slot") as mocked_connect,
+            ):
+                vpngate_manager.ensure_proxy_slot(0)
+
+            # 仅配置 IP 类型时不做地区限定：直接命中全局住宅节点（等级 0，无降级）
+            call_args = mocked_connect.call_args
+            self.assertEqual(call_args.args, (0, "japan-residential"))
+            self.assertIsNone(call_args.kwargs.get("degradation"))
+        finally:
+            vpngate_manager.initial_node_pool_test_done = old_done
+            vpngate_manager.proxy_slots_runtime[0].clear()
+            vpngate_manager.proxy_slots_runtime[0].update(old_runtime)
+
+    def test_ip_type_only_degrades_directly_to_lowest_latency(self) -> None:
+        old_done = vpngate_manager.initial_node_pool_test_done
+        old_runtime = dict(vpngate_manager.proxy_slots_runtime[0])
+        try:
+            vpngate_manager.initial_node_pool_test_done = True
+            config = self._proxy_config()
+            config["proxy_slots"][0]["routing_ip_type"] = "residential"
+            vpngate_manager.proxy_slots_runtime[0].update(
+                process=None,
+                active_node_id="",
+                connecting=False,
+                switch_country="",
+                error="",
+            )
+            nodes = [
+                {
+                    "id": "canada-hosting",
+                    "country": "Canada",
+                    "ip_type": "hosting",
+                    "probe_status": NODE_STATUS_AVAILABLE,
+                    "latency_ms": 30,
+                    "latency_source": vpngate_manager.LATENCY_SOURCE,
+                    "score": 100,
+                },
+                {
+                    "id": "japan-hosting",
+                    "country": "Japan",
+                    "ip_type": "hosting",
+                    "probe_status": NODE_STATUS_AVAILABLE,
+                    "latency_ms": 10,
+                    "latency_source": vpngate_manager.LATENCY_SOURCE,
+                    "score": 100,
+                },
+            ]
+            with (
+                patch.object(vpngate_manager, "load_ui_config", return_value=config),
+                patch.object(vpngate_manager, "read_nodes", return_value=nodes),
+                patch.object(vpngate_manager, "slot_process_running", return_value=False),
+                patch.object(vpngate_manager, "connect_proxy_slot") as mocked_connect,
+            ):
+                vpngate_manager.ensure_proxy_slot(0)
+
+            # 全局无住宅节点 → 直接降级为不限地区，选择全局延时最低节点（等级 2）
+            call_args = mocked_connect.call_args
+            self.assertEqual(call_args.args, (0, "japan-hosting"))
+            self.assertEqual(call_args.kwargs.get("degradation", {}).get("tier"), 2)
+        finally:
+            vpngate_manager.initial_node_pool_test_done = old_done
+            vpngate_manager.proxy_slots_runtime[0].clear()
+            vpngate_manager.proxy_slots_runtime[0].update(old_runtime)
+
+    def test_auto_switch_keeps_region_only_node_and_marks_ip_type_fallback(self) -> None:
+        old_done = vpngate_manager.initial_node_pool_test_done
+        old_runtime = dict(vpngate_manager.proxy_slots_runtime[0])
+        try:
+            vpngate_manager.initial_node_pool_test_done = True
+            config = self._proxy_config()
+            config["proxy_slots"][0].update(
+                preferred_country="Japan",
+                routing_ip_type="residential",
+            )
+            current = {
+                "id": "current-hosting",
+                "country": "Japan",
+                "ip_type": "hosting",
+                "probe_status": NODE_STATUS_AVAILABLE,
+                "latency_ms": 10,
+                "latency_source": vpngate_manager.LATENCY_SOURCE,
+            }
+            vpngate_manager.proxy_slots_runtime[0].update(
+                active_node_id="current-hosting",
+                connecting=False,
+                switch_country="",
+                using_fallback=False,
+            )
+            with (
+                patch.object(vpngate_manager, "load_ui_config", return_value=config),
+                patch.object(vpngate_manager, "read_nodes", return_value=[current]),
+                patch.object(vpngate_manager, "node_for_runtime", return_value=current),
+                patch.object(vpngate_manager, "slot_process_running", return_value=True),
+                patch.object(vpngate_manager, "connect_proxy_slot") as mocked_connect,
+            ):
+                vpngate_manager.ensure_proxy_slot(0)
+
+            mocked_connect.assert_not_called()
+            self.assertTrue(vpngate_manager.proxy_slots_runtime[0]["using_fallback"])
+        finally:
+            vpngate_manager.initial_node_pool_test_done = old_done
+            vpngate_manager.proxy_slots_runtime[0].clear()
+            vpngate_manager.proxy_slots_runtime[0].update(old_runtime)
+
+    def test_slot_candidates_ip_type_override_ignores_config_filter(self) -> None:
+        config = self._proxy_config()
+        config["proxy_slots"][0]["routing_ip_type"] = "residential"
+        nodes = [
+            {
+                "id": "japan-hosting",
+                "country": "Japan",
+                "ip_type": "hosting",
+                "probe_status": NODE_STATUS_AVAILABLE,
+                "latency_ms": 10,
+                "latency_source": vpngate_manager.LATENCY_SOURCE,
+                "score": 100,
+            },
+            {
+                "id": "japan-residential",
+                "country": "Japan",
+                "ip_type": "residential",
+                "probe_status": NODE_STATUS_AVAILABLE,
+                "latency_ms": 30,
+                "latency_source": vpngate_manager.LATENCY_SOURCE,
+                "score": 100,
+            },
+        ]
+        with (
+            patch.object(vpngate_manager, "load_ui_config", return_value=config),
+            patch.object(vpngate_manager, "read_nodes", return_value=nodes),
+            patch.object(vpngate_manager, "used_node_ids", return_value=set()),
+        ):
+            strict_candidates = vpngate_manager.slot_candidates(0, "Japan")
+            relaxed_candidates = vpngate_manager.slot_candidates(0, "Japan", ip_type="all")
+
+        self.assertEqual([node["id"] for node in strict_candidates], ["japan-residential"])
+        self.assertEqual([node["id"] for node in relaxed_candidates], ["japan-hosting", "japan-residential"])
 
     def test_timeout_switch_remembers_failed_node_region_after_stop(self) -> None:
         old_runtime = dict(vpngate_manager.proxy_slots_runtime[0])

@@ -142,6 +142,9 @@ proxy_slots_runtime: list[dict[str, Any]] = [
         "proxy_latency_ms": 0,
         "error": "",
         "using_fallback": False,
+        "degradation": {},
+        "waiting_node_refresh": False,
+        "degraded_retry_at": 0.0,
         "switch_country": "",
         "last_health_check": 0.0,
         "last_google204_check": 0.0,
@@ -158,6 +161,9 @@ vpn_operation_lock = threading.Lock()
 PENDING_NODE_TEST_RETRY_SECONDS = env_int("PENDING_NODE_TEST_RETRY_SECONDS", 10, 1, 300)
 ACTIVE_PROXY_GOOGLE204_INTERVAL_SECONDS = env_int("ACTIVE_PROXY_GOOGLE204_INTERVAL_SECONDS", 30, 1, 3600)
 ACTIVE_PROXY_GOOGLE204_TIMEOUT_LIMIT = env_int("ACTIVE_PROXY_GOOGLE204_TIMEOUT_LIMIT", 5, 1, 100)
+# 自动切换所有降级均失败后进入“等待节点刷新”状态的冷却间隔；
+# 冷却期内不重复计算降级链，避免 1 秒级守护循环过度重试。
+DEGRADED_RETRY_SECONDS = env_int("DEGRADED_RETRY_SECONDS", 60, 5, 3600)
 PENDING_NODE_PROBE_STATUSES = (None, NODE_STATUS_QUEUED, NODE_STATUS_NOT_CHECKED, NODE_STATUS_TESTING)
 node_test_state_lock = threading.Lock()
 node_test_process_lock = threading.Lock()
@@ -379,14 +385,34 @@ def node_matches_ip_type(node: dict[str, Any], ip_type: str) -> bool:
     return True
 
 
+def slot_node_falls_back(node: dict[str, Any], preferred_country: str, ip_type: str) -> bool:
+    """当前节点是否未完全满足“首选地区 + IP 类型”配置（处于降级状态）。"""
+    preferred_country = str(preferred_country or "").strip()
+    ip_type = str(ip_type or "all")
+    if not preferred_country and ip_type == "all":
+        return False
+    if preferred_country and not country_matches(node.get("country"), preferred_country):
+        return True
+    return not node_matches_ip_type(node, ip_type)
+
+
 def slot_candidates(
     index: int,
     country_filter: str = "",
     nodes: list[dict[str, Any]] | None = None,
     config: dict[str, Any] | None = None,
+    ip_type: str = "",
+    allow_used: bool = False,
 ) -> list[dict[str, Any]]:
+    """返回槽位候选节点。
+
+    - ip_type 为空时使用槽位配置的 IP 类型；传 "all" 表示忽略 IP 类型限制。
+    - allow_used=True 时允许选择已被其他代理端口占用的节点
+      （降级级 c：允许重复连接）；排序优先未占用节点，其次延迟最低。
+    """
     slot_config = (config or load_ui_config())["proxy_slots"][index]
-    ip_type = str(slot_config.get("routing_ip_type") or "all")
+    if not ip_type:
+        ip_type = str(slot_config.get("routing_ip_type") or "all")
     used = used_node_ids(index)
     nodes = read_nodes() if nodes is None else nodes
     used_countries = {
@@ -396,7 +422,8 @@ def slot_candidates(
     }
     candidates = []
     for node in nodes:
-        if str(node.get("id") or "") in used or node.get("probe_status") != NODE_STATUS_AVAILABLE:
+        node_id = str(node.get("id") or "")
+        if (not allow_used and node_id in used) or node.get("probe_status") != NODE_STATUS_AVAILABLE:
             continue
         if node.get("latency_source") != LATENCY_SOURCE or parse_int(node.get("latency_ms")) <= 0:
             continue
@@ -405,9 +432,18 @@ def slot_candidates(
         if country_filter and not country_matches(node.get("country"), country_filter):
             continue
         candidates.append(node)
+
+    def preference(node: dict[str, Any]) -> int:
+        if allow_used:
+            # 降级级 c：未被占用的节点优先，尽量避免不必要的重复连接
+            return 0 if str(node.get("id") or "") not in used else 1
+        return (
+            0 if country_filter or normalized_country_name(node.get("country")) not in used_countries else 1
+        )
+
     candidates.sort(
         key=lambda node: (
-            0 if country_filter or normalized_country_name(node.get("country")) not in used_countries else 1,
+            preference(node),
             parse_int(node.get("latency_ms")) or 999999,
             -parse_int(node.get("score")),
         )
@@ -415,12 +451,106 @@ def slot_candidates(
     return candidates
 
 
+def slot_connection_plan(
+    index: int,
+    target_country: str,
+    nodes: list[dict[str, Any]],
+    config: dict[str, Any],
+    ip_type: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """按降级链逐级放宽候选条件，返回 (候选节点列表, 降级追踪信息)。
+
+    等级 0：地区 + IP 类型（用户完整选项，无降级，plan 为 None）。
+    降级一：保留地区要求（若配置了地区），放松其他非地区限制（忽略 IP 类型）。
+    降级二：在满足地区要求的基础上，按“延迟最低且当前未连接”择优。
+    降级三：允许重复连接，可复用已被其他端口占用的节点，保证端口可用。
+    最终状态：以上全部失败返回空列表并标记 abnormal，由调用方进入等待节点刷新状态。
+    仅配置 IP 类型而未配置地区时（target_country 为空），不做地区限定，
+    直接全局按“IP 类型 → 延时最低 → 节点复用 → 等待刷新”降级。
+
+    plan["steps"] 记录每一级降级的触发条件与调整内容，便于追踪与排查。
+    所有降级步骤都是纯内存筛选，不涉及网络等待。
+    """
+    scope_label = normalized_country_name(target_country) if target_country else "全部地区"
+    in_scope = "该地区" if target_country else "全局"
+    steps: list[dict[str, Any]] = []
+
+    def build_plan(tier: Any, adjustment: str) -> dict[str, Any]:
+        return {"tier": tier, "adjustment": adjustment, "steps": steps}
+
+    # 等级 0：地区 + IP 类型（用户明确选择的完整选项，最高优先级）
+    candidates = slot_candidates(index, target_country, nodes, config, ip_type=ip_type)
+    if candidates:
+        return candidates, None
+    steps.append({
+        "tier": 0,
+        "outcome": "无候选",
+        "trigger": f"{scope_label} 内没有同时满足 IP 类型 {ip_type} 的可用节点",
+    })
+
+    # 降级一：保留地区要求（若配置了地区），放松其他非地区限制（忽略 IP 类型）
+    steps.append({
+        "tier": 1,
+        "adjustment": "忽略 IP 类型，" + ("保留地区要求" if target_country else "不限地区"),
+        "trigger": f"{scope_label} 内没有满足 IP 类型 {ip_type} 的节点",
+    })
+    candidates = slot_candidates(index, target_country, nodes, config, ip_type="all")
+    if candidates:
+        steps.append({
+            "tier": 2,
+            "adjustment": f"选择{in_scope}延迟最低且当前未连接的节点",
+            "outcome": f"候选 {len(candidates)} 个",
+        })
+        return candidates, build_plan(
+            2,
+            f"降级为{'仅保留地区要求' if target_country else '不限地区'}，选择{in_scope}延迟最低且当前未连接的节点",
+        )
+    steps.append({
+        "tier": 2,
+        "outcome": "无候选",
+        "trigger": f"{scope_label} 内没有可用的未连接节点",
+    })
+
+    # 降级三：允许重复连接，复用已被其他端口占用的节点
+    steps.append({
+        "tier": 3,
+        "adjustment": "允许重复连接（节点可被多个端口复用）",
+        "trigger": f"{scope_label} 内可用节点不足",
+    })
+    candidates = slot_candidates(index, target_country, nodes, config, ip_type="all", allow_used=True)
+    if candidates:
+        steps.append({
+            "tier": 3,
+            "outcome": f"候选 {len(candidates)} 个（含已占用节点）",
+        })
+        return candidates, build_plan(
+            3,
+            "允许重复连接：复用已被其他端口占用的节点以保证端口可用",
+        )
+
+    # 最终状态：系统异常，等待节点重新获取后再尝试连接
+    steps.append({
+        "tier": "abnormal",
+        "adjustment": "进入等待节点刷新状态",
+        "trigger": f"{scope_label} 在全部降级后仍无任何可用节点",
+    })
+    return [], build_plan("abnormal", "等待节点池刷新后重新连接")
+
+
 def connect_proxy_slot(
     index: int,
     node_id: str,
     update_preference: bool = False,
     allow_during_maintenance: bool = False,
+    allow_shared: bool = False,
+    degradation: dict[str, Any] | None = None,
 ) -> str:
+    """建立代理槽位连接。
+
+    - allow_shared=True 表示允许重复连接（降级级 c）：跳过“节点已被其他端口占用”的独占检查，
+      用于节点池不足时保证每个端口都能建立有效访问。
+    - degradation 为本次连接所采用的降级追踪信息（plan），用于 UI 展示与日志追踪。
+    """
     node_id = str(node_id or "").strip()
     if not node_id:
         raise ValueError("节点 ID 不能为空")
@@ -438,14 +568,15 @@ def connect_proxy_slot(
         node = next((item for item in nodes if item.get("id") == node_id), None)
         if node is None:
             raise ValueError(f"找不到节点: {node_id}")
-        if node_id in used_node_ids(index):
+        if not allow_shared and node_id in used_node_ids(index):
             raise RuntimeError("该节点已被其他代理端口占用，请选择不同节点")
-        with lock:
-            reserved_node_slots[node_id] = index
-            reserved = True
+        if not allow_shared:
+            with lock:
+                reserved_node_slots[node_id] = index
+                reserved = True
 
         with vpn_operation_lock:
-            if node_id in used_node_ids(index):
+            if not allow_shared and node_id in used_node_ids(index):
                 raise RuntimeError("该节点在等待连接期间已被其他代理端口占用")
             _stop_proxy_slot_locked(index)
             runtime["connecting"] = True
@@ -491,6 +622,7 @@ def connect_proxy_slot(
             str(node.get("country") or "").strip()
             if update_preference else str(slot_config.get("preferred_country") or "").strip()
         )
+        ip_type = str(slot_config.get("routing_ip_type") or "all")
         latency = parse_int(node.get("latency_ms")) if node.get("latency_source") == LATENCY_SOURCE else 0
         runtime.update(
             process=process,
@@ -499,7 +631,7 @@ def connect_proxy_slot(
             latency_ms=latency,
             proxy_ok=False,
             error="",
-            using_fallback=bool(preferred_country and not country_matches(node.get("country"), preferred_country)),
+            using_fallback=slot_node_falls_back(node, preferred_country, ip_type),
             health_failures=0,
             google204_timeout_failures=0,
             last_google204_check=0.0,
@@ -534,6 +666,8 @@ def connect_proxy_slot(
 
         config = update_ui_config(persist_slot_selection)
         preferred_country = str(config["proxy_slots"][index].get("preferred_country") or "").strip()
+        ip_type = str(config["proxy_slots"][index].get("routing_ip_type") or "all")
+        current_degradation = degradation or {}
         runtime.update(
             proxy_ok=True,
             proxy_ip=health.get("ip", "-"),
@@ -541,10 +675,16 @@ def connect_proxy_slot(
             google204_timeout_failures=0,
             last_google204_check=time.time(),
             switch_country="",
-            using_fallback=bool(preferred_country and not country_matches(node.get("country"), preferred_country)),
+            using_fallback=slot_node_falls_back(node, preferred_country, ip_type) or bool(current_degradation),
+            degradation=current_degradation,
+            waiting_node_refresh=False,
         )
         runtime["connecting"] = False
-        log_to_json("INFO", f"Proxy{index + 1}", f"已连接 {node_id}，接口 {PROXY_INTERFACES[index]}，端口 {PROXY_PORTS[index]}")
+        log_to_json(
+            "INFO", f"Proxy{index + 1}",
+            f"已连接 {node_id}，接口 {PROXY_INTERFACES[index]}，端口 {PROXY_PORTS[index]}"
+            + (f"，降级等级 {degradation.get('tier')}" if degradation else ""),
+        )
         return f"代理 {index + 1} 已连接 {normalized_country_name(node.get('country'))} 节点"
     except Exception as exc:
         if started_new_process:
@@ -727,28 +867,73 @@ def ensure_proxy_slot(
         and node_matches_ip_type(current, ip_type)
     )
     if slot_process_running(index) and current_matches:
+        # 当前节点完全符合用户选项：恢复/保持最高连接质量，清除降级状态
         proxy_slots_runtime[index]["using_fallback"] = False
+        proxy_slots_runtime[index]["degradation"] = {}
+        proxy_slots_runtime[index]["waiting_node_refresh"] = False
         return
 
     switch_country = str(proxy_slots_runtime[index].get("switch_country") or "").strip()
     current_country = str(current.get("country") or "").strip() if current else ""
-    target_country = preferred_country or switch_country or current_country
-    candidates = slot_candidates(index, target_country, nodes, ui_config)
-    if not candidates and target_country:
-        candidates = slot_candidates(index, nodes=nodes, config=ui_config)
-    if slot_process_running(index) and current and candidates and candidates[0].get("id") == current.get("id"):
-        proxy_slots_runtime[index]["using_fallback"] = bool(
-            preferred_country and not country_matches(current.get("country"), preferred_country)
+    if preferred_country:
+        # 用户明确配置了地区：降级链严格保留该地区要求，在地区内逐级降级
+        target_country = preferred_country
+    elif ip_type != "all":
+        # 仅配置了 IP 类型、未配置地区：不做地区限定，全局按
+        # “IP 类型 → 延时最低 → 节点复用 → 等待刷新”降级
+        target_country = ""
+    else:
+        # 未配置任何选项：沿用失效节点/当前节点地区作为连续性目标
+        target_country = switch_country or current_country
+    runtime = proxy_slots_runtime[index]
+    scope_label = normalized_country_name(target_country) if target_country else "全部地区"
+
+    # 最终状态冷却期：所有降级均失败后等待节点池刷新，冷却期内不重复计算降级链
+    if runtime.get("waiting_node_refresh") and (
+        time.time() - float(runtime.get("degraded_retry_at") or 0) < DEGRADED_RETRY_SECONDS
+    ):
+        return
+
+    candidates, plan = slot_connection_plan(index, target_country, nodes, ui_config, ip_type)
+    if not candidates:
+        # 最终状态：判定为系统异常，等待触发节点重新获取机制后再尝试连接
+        runtime["waiting_node_refresh"] = True
+        runtime["degraded_retry_at"] = time.time()
+        runtime["degradation"] = plan or {}
+        runtime["using_fallback"] = True
+        runtime["error"] = (
+            f"{scope_label} 当前没有任何可用节点，已进入等待节点刷新状态；"
+            "节点池刷新后将自动重试连接"
+        )
+        log_to_json(
+            "WARNING", f"Proxy{index + 1}",
+            f"自动切换进入等待节点刷新状态: {scope_label} 在全部降级后无可用节点",
         )
         return
+
+    runtime["waiting_node_refresh"] = False
+    if slot_process_running(index) and current and candidates and candidates[0].get("id") == current.get("id"):
+        # 当前节点仍是降级后的最优选择，保持连接并记录降级状态
+        runtime["using_fallback"] = bool(plan)
+        runtime["degradation"] = plan or {}
+        return
+
+    if plan:
+        log_to_json(
+            "INFO", f"Proxy{index + 1}",
+            f"自动切换降级生效（等级 {plan.get('tier')}）: {plan.get('adjustment')}",
+        )
     last_error = "没有可用节点"
     for candidate in candidates[:3]:
         try:
-            connect_proxy_slot(
-                index,
-                str(candidate.get("id") or ""),
-                **({"allow_during_maintenance": True} if allow_during_maintenance else {}),
-            )
+            connect_kwargs: dict[str, Any] = {}
+            if allow_during_maintenance:
+                connect_kwargs["allow_during_maintenance"] = True
+            if plan and plan.get("tier") == 3:
+                connect_kwargs["allow_shared"] = True
+            if plan:
+                connect_kwargs["degradation"] = plan
+            connect_proxy_slot(index, str(candidate.get("id") or ""), **connect_kwargs)
             return
         except Exception as exc:
             last_error = str(exc)
@@ -798,6 +983,8 @@ def proxy_slot_payload(index: int, nodes: list[dict[str, Any]], config: dict[str
         "switch_mode": slot_config.get("switch_mode", "auto"),
         "enabled": slot_config.get("enabled", True),
         "using_fallback": bool(runtime.get("using_fallback")),
+        "degradation": runtime.get("degradation") or {},
+        "waiting_node_refresh": bool(runtime.get("waiting_node_refresh")),
         "connected_seconds": int(time.time() - runtime["connected_at"]) if running and runtime.get("connected_at") else 0,
         "traffic": traffic_slot_payload(index),
         "error": runtime.get("error", ""),
@@ -1039,11 +1226,14 @@ def merge_node_cache(
             slots_left,
             max(0, residential_target - protected_residential),
         )
+        # 先为住宅/移动类型保留至多一半名额（奇数向上取整），用可用住宅/移动节点填
         residential_available = [
             node for node in available if node.get("ip_type") in ("residential", "mobile")
         ]
         selected = residential_available[:residential_slots]
         selected_ids = {str(node.get("id") or "") for node in selected}
+        # 可用住宅/移动节点不足时，用本地区其他类型（机房）的可用节点补足，
+        # 保证地区池尽量满额（默认 10）且池内节点优先可用
         remaining_available = [
             node for node in available if str(node.get("id") or "") not in selected_ids
         ]
