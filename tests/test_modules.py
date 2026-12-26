@@ -437,6 +437,32 @@ class RegionNodePoolTests(unittest.TestCase):
 
 
 class NetworkIsolationTests(unittest.TestCase):
+    def test_openvpn_version_selects_supported_client_options(self) -> None:
+        versions = (
+            ("2.4.12", "--ncp-ciphers", False),
+            ("2.6.22", "--data-ciphers", False),
+            ("2.7.10", "--data-ciphers", True),
+            ("2.10.0", "--data-ciphers", True),
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "node.ovpn"
+            config_path.write_text("client\nproto udp\nremote 192.0.2.10 1194\n", encoding="utf-8")
+            for version, cipher_option, dns_helper in versions:
+                result = subprocess.CompletedProcess(
+                    ["openvpn", "--version"], 0, stdout=f"OpenVPN {version} x86_64-pc-linux-gnu\n", stderr="",
+                )
+                with (
+                    self.subTest(version=version),
+                    patch.object(openvpn_runtime.sys, "platform", "linux"),
+                    patch.object(openvpn_runtime, "_openvpn_version", None),
+                    patch.object(openvpn_runtime.subprocess, "run", return_value=result),
+                ):
+                    command = openvpn_runtime.openvpn_command(str(config_path), True, "tun10")
+                    self.assertIn(cipher_option, command)
+                    self.assertEqual("--dns-updown" in command, dns_helper)
+                    if dns_helper:
+                        self.assertEqual(command[command.index("--dns-updown") + 1], "disable")
+
     def test_managed_openvpn_cannot_modify_container_routes(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             config_path = Path(temp_dir) / "node.ovpn"
@@ -444,7 +470,7 @@ class NetworkIsolationTests(unittest.TestCase):
                 "client\nproto udp\nremote 192.0.2.10 1194\nredirect-gateway def1\n",
                 encoding="utf-8",
             )
-            with patch.object(openvpn_runtime, "get_openvpn_version", return_value=2.6):
+            with patch.object(openvpn_runtime, "get_openvpn_version", return_value=(2, 7)):
                 command = openvpn_runtime.openvpn_command(str(config_path), True, "tun10")
 
         self.assertIn("--route-nopull", command)
@@ -455,11 +481,12 @@ class NetworkIsolationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             config_path = Path(temp_dir) / "node.ovpn"
             config_path.write_text("client\nproto udp\nremote 192.0.2.10 1194\n", encoding="utf-8")
-            with patch.object(openvpn_runtime, "get_openvpn_version", return_value=2.6):
+            with patch.object(openvpn_runtime, "get_openvpn_version", return_value=(2, 7)):
                 command = openvpn_runtime.openvpn_command(str(config_path), False, "tun10")
 
         self.assertNotIn("--route-nopull", command)
         self.assertNotIn("--route-noexec", command)
+        self.assertNotIn("--dns-updown", command)
 
     def test_policy_rule_has_stable_cleanup_priority(self) -> None:
         commands: list[list[str]] = []

@@ -384,5 +384,3 @@ def fetch_candidates(max_scan_rows: int | None = None) -> list[dict[str, Any]]:
 
 def cached_nodes() -> list[dict[str, Any]]:
     return read_nodes()
-
-_openvpn_version = None

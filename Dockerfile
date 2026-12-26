@@ -1,8 +1,8 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-trixie
 
 LABEL org.opencontainers.image.title="DockerVPNGate" \
       org.opencontainers.image.description="VPNGate-based HTTP/SOCKS5 proxy gateway" \
-      org.opencontainers.image.source="https://github.com/baoweise-bot/DockerVPNGate"
+      org.opencontainers.image.source="https://github.com/snakexgc/DockerVPNGate"
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -10,14 +10,22 @@ ENV PYTHONUNBUFFERED=1 \
     UI_HOST=0.0.0.0 \
     LOCAL_PROXY_HOST=0.0.0.0
 
-RUN apt-get update \
+# Select only OpenVPN from Debian Backports. Keep the other tools on stable.
+RUN printf '%s\n' \
+        'Types: deb' \
+        'URIs: https://deb.debian.org/debian' \
+        'Suites: trixie-backports' \
+        'Components: main' \
+        'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+        > /etc/apt/sources.list.d/backports.sources \
+    && apt-get update --error-on=any \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         iproute2 \
         iptables \
         iputils-ping \
-        openvpn \
+        openvpn/trixie-backports \
         procps \
         tini \
     && rm -rf /var/lib/apt/lists/*

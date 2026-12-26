@@ -59,7 +59,7 @@ def upstream_proxy_auth_file() -> str | None:
         print(f"[上游代理认证] 写入认证文件失败: {exc}", flush=True)
         return None
 
-_openvpn_version: float | None = None
+_openvpn_version: tuple[int, int] | None = None
 
 def split_openvpn_command() -> list[str]:
     try:
@@ -67,21 +67,21 @@ def split_openvpn_command() -> list[str]:
     except ValueError as exc:
         raise RuntimeError(f"OPENVPN_CMD 配置无法解析: {exc}") from exc
 
-def get_openvpn_version() -> float:
+def get_openvpn_version() -> tuple[int, int]:
     global _openvpn_version
     if _openvpn_version is not None:
         return _openvpn_version
     try:
         cmd = split_openvpn_command()
         res = subprocess.run(cmd + ["--version"], capture_output=True, text=True, timeout=2)
-        match = re.search(r"OpenVPN\s+(\d+\.\d+)", res.stdout or res.stderr)
+        match = re.search(r"OpenVPN\s+(\d+)\.(\d+)", res.stdout or res.stderr)
         if match:
-            _openvpn_version = float(match.group(1))
+            _openvpn_version = (int(match[1]), int(match[2]))
             return _openvpn_version
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         pass
-    _openvpn_version = 2.4
-    return _openvpn_version
+    # Preserve the legacy fallback but retry detection after transient failures.
+    return (2, 4)
 
 def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> list[str]:
     command = split_openvpn_command()
@@ -112,10 +112,8 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> 
     )
 
     version = get_openvpn_version()
-    if version >= 2.5:
-        command.extend(["--data-ciphers", "AES-128-CBC:AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"])
-    else:
-        command.extend(["--ncp-ciphers", "AES-128-CBC:AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"])
+    cipher_option = "--data-ciphers" if version >= (2, 5) else "--ncp-ciphers"
+    command.extend([cipher_option, "AES-128-CBC:AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"])
 
     command.extend(["--verb", "3"])
     # Level 1 allows OpenVPN's built-in ip/route helpers but forbids downloaded
@@ -150,6 +148,10 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> 
         # can replace the container's main/default route and take the API and
         # every other node offline.
         command.extend(["--route-nopull", "--route-noexec"])
+        # OpenVPN 2.7 added a default DNS helper on Linux. No individual
+        # tunnel or temporary node test should change the shared resolver.
+        if version >= (2, 7) and sys.platform.startswith("linux"):
+            command.extend(["--dns-updown", "disable"])
     return command
 
 def stop_process(process: subprocess.Popen[str] | None) -> None:

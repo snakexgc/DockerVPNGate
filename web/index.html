@@ -7,144 +7,268 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<div class="layout">
-  <aside class="sidebar" id="sidebar">
-    <div class="brand"><div class="brand-mark">D</div><div><strong>DockerVPNGate</strong><small>Multi Exit Gateway</small></div></div>
-    <button class="nav-button active" data-screen="system"><span class="nav-icon">◫</span>系统状态</button>
-    <button class="nav-button" data-screen="nodes"><span class="nav-icon">◎</span>节点配置<span class="nav-count" id="nav-node-count">0</span></button>
-    <div class="subnav" id="slot-nav"></div>
-    <button class="nav-button" data-screen="logs"><span class="nav-icon">≡</span>运行日志</button>
-    <button class="nav-button" data-screen="settings"><span class="nav-icon">⚙</span>设置</button>
-    <div class="side-footer">
-      <div class="side-health">已连接 <strong id="side-connected">0 / 5</strong></div>
-      <button class="nav-button logout" id="logout"><span class="nav-icon">↪</span>退出登录</button>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+  <symbol id="i-nodes" viewBox="0 0 24 24"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="18" r="3"/><circle cx="19" cy="18" r="3"/><path d="m10.5 7.6-4 7.8m7-7.8 4 7.8M8 18h8"/></symbol>
+  <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.1M7 17.5h.1"/></symbol>
+  <symbol id="i-log" viewBox="0 0 24 24"><path d="M6 3h8l5 5v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM13 3v6h6M8 13h7m-7 4h5"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.25"/><path d="m9.5 4 .8-2h3.4l.8 2 2.1 1.2 2.1-.2 1.8 3-1.3 1.8v4.4l1.3 1.8-1.8 3-2.1-.2-2.1 1.2-.8 2h-3.4l-.8-2-2.1-1.2-2.1.2-1.8-3 1.3-1.8V9.8L3.5 8l1.8-3 2.1.2Z"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m5-13 5 5-5 5M8 12h12"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-1a6 6 0 0 1 6-5h4a6 6 0 0 1 6 5v1"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 4v6h-6M4 20v-6h6M20 10a8.2 8.2 0 0 0-15.3-2M4 14a8.2 8.2 0 0 0 15.3 2"/></symbol>
+  <symbol id="i-reset" viewBox="0 0 24 24"><path d="M3 4v6h6M3.5 10a8.5 8.5 0 1 1 .8 6"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 3v17m-7-7 7 7 7-7"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 21V4m-7 7 7-7 7 7"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 24 24"><path d="m6 5 6 6 6-6M6 13l6 6 6-6"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12q10-16 20 0-10 16-20 0Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-hide" viewBox="0 0 24 24"><path d="M3 3l18 18M9 5q7-3 13 7l-3 4M5 8l-3 4q6 10 14 7"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></symbol>
+</svg>
+<a class="skip-link" href="#page-title">跳到主要内容</a>
+<div class="scrim" id="scrim" hidden></div>
+<aside class="sidebar" id="sidebar" aria-label="主菜单">
+  <div class="brand">
+    <svg width="33" height="37" viewBox="0 0 36 40" fill="none" aria-hidden="true">
+      <path fill="#295ef4" d="M18 1 34 7v11c0 9.3-6.4 16.7-16 21C8.4 34.7 2 27.3 2 18V7L18 1Z"/>
+      <path d="m10 14 8 13 8-13" stroke="white" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    DockerVPNGate
+    <button type="button" class="icon-btn mobile-only" id="close-menu" aria-label="关闭菜单"><svg class="icon"><use href="#i-close"/></svg></button>
+  </div>
+  <nav aria-label="主导航">
+    <button class="nav-button active" data-screen="system"><svg class="icon"><use href="#i-grid"/></svg>系统概览</button>
+    <button class="nav-button" data-screen="nodes"><svg class="icon"><use href="#i-nodes"/></svg>节点池<span class="nav-count" id="nav-node-count">–</span></button>
+    <button class="nav-button" data-screen="logs"><svg class="icon"><use href="#i-log"/></svg>运行日志</button>
+    <button class="nav-button" data-screen="settings"><svg class="icon"><use href="#i-settings"/></svg>系统设置</button>
+    <h2 class="nav-heading">代理配置</h2>
+    <div id="slot-nav"></div>
+  </nav>
+  <div class="account">
+    <div class="avatar"><svg class="icon"><use href="#i-user"/></svg></div>
+    <div class="username"><strong id="account-name"></strong><small>管理员</small></div>
+    <button type="button" class="icon-btn" id="logout" aria-label="退出登录" title="退出登录"><svg class="icon"><use href="#i-logout"/></svg></button>
+  </div>
+</aside>
+
+<main class="content">
+  <header class="topbar">
+    <button class="icon-btn mobile-only" id="mobile-menu" aria-expanded="false" aria-controls="sidebar" aria-label="打开菜单"><svg class="icon"><use href="#i-menu"/></svg></button>
+    <h1 id="page-title" tabindex="-1">系统概览</h1>
+    <span class="sync" id="sync-status">正在加载</span>
+    <button class="btn" id="reload" aria-label="刷新" title="刷新"><svg class="icon"><use href="#i-refresh"/></svg><span>刷新</span></button>
+    <button class="btn btn-primary" id="save-settings" type="submit" form="settings-form" hidden>保存设置</button>
+  </header>
+
+  <section class="screen active" id="screen-system">
+    <div class="summary-grid">
+      <article class="summary online">
+        <svg class="wave" viewBox="0 0 320 160" preserveAspectRatio="none" aria-hidden="true" id="wave"></svg>
+        <h2><svg class="icon"><use href="#i-server"/></svg>在线代理</h2>
+        <div class="value"><strong id="sum-online">–</strong><span id="sum-slots">/ 5</span></div>
+        <div class="caption"><svg class="icon"><use href="#i-clock"/></svg>已运行 <span id="sum-uptime">–</span></div>
+      </article>
+      <article class="summary availability">
+        <h2><svg class="icon"><use href="#i-nodes"/></svg>可用节点</h2>
+        <div class="value"><strong id="sum-nodes">–</strong><span id="sum-node-total"></span></div>
+        <div class="caption"><svg class="icon"><use href="#i-globe"/></svg><span id="sum-countries">–</span></div>
+        <div class="ring" aria-hidden="true">
+          <svg viewBox="0 0 80 80"><circle cx="40" cy="40" r="35"/><circle id="node-ratio" cx="40" cy="40" r="35" pathLength="100" stroke-dasharray="0 100"/></svg>
+          <span id="node-percent">–</span>
+        </div>
+      </article>
+      <article class="summary traffic">
+        <h2><svg class="icon"><use href="#i-activity"/></svg>实时流量</h2>
+        <button class="text-btn" id="reset-traffic" title="清零全部代理流量" aria-label="清零全部代理流量"><svg class="icon"><use href="#i-reset"/></svg><span>清零</span></button>
+        <div class="rates">
+          <div class="download" title="下载速率"><svg class="icon"><use href="#i-down"/></svg><span class="sr-only">下载</span><span id="sum-download-rate">–</span></div>
+          <div class="upload" title="上传速率"><svg class="icon"><use href="#i-up"/></svg><span class="sr-only">上传</span><span id="sum-upload-rate">–</span></div>
+        </div>
+        <div class="caption"><span>今日 <b id="sum-today">–</b></span><span>累计 <b id="sum-traffic-total">–</b></span></div>
+      </article>
     </div>
-  </aside>
-
-  <main class="content">
-    <header class="topbar">
-      <div style="display:flex;gap:12px;align-items:flex-start"><button class="btn mobile-menu" id="mobile-menu">☰</button><div><h1 id="page-title">系统状态</h1><p id="page-subtitle">代理出口的实时运行状态</p></div></div>
-      <div class="top-actions"><button class="btn btn-primary settings-save-action" id="save-settings" type="button">保存设置</button><button class="btn btn-danger traffic-reset-action" id="reset-traffic" type="button">清除数据</button><button class="btn" id="reload">刷新</button></div>
-    </header>
-
-    <section class="screen active" id="screen-system">
-      <div class="summary-grid">
-        <div class="summary"><label>在线代理</label><strong id="sum-online">0 / 5</strong></div>
-        <div class="summary"><label>可用节点</label><strong id="sum-nodes">0</strong></div>
-        <div class="summary"><label>总代理流量</label><div class="traffic-summary"><span class="down" id="sum-download-rate">↓ 0 B/s</span><span class="up" id="sum-upload-rate">↑ 0 B/s</span><span class="total" id="sum-traffic-total">总流量 0 B</span></div></div>
-        <div class="summary"><label>服务运行时间</label><strong id="sum-uptime">0m</strong></div>
+    <div class="panel exits">
+      <div class="panel-head">
+        <h2>代理出口</h2>
+        <button type="button" class="text-btn" id="expand-all" aria-controls="proxy-grid" aria-expanded="false"><svg class="icon"><use href="#i-expand"/></svg><span>展开全部</span></button>
       </div>
-      <div class="proxy-grid" id="proxy-grid"></div>
-    </section>
+      <div class="pool-notice" id="pool-notice" hidden>
+        <span></span><button class="text-btn" data-screen="nodes">前往节点池</button>
+      </div>
+      <table class="proxy-table" aria-label="各代理出口运行状态">
+        <thead><tr><th>代理 / 端口</th><th>状态</th><th>出口节点</th><th>节点延迟</th><th>实时速率</th><th>今日流量</th><th>操作</th></tr></thead>
+        <tbody id="proxy-grid"><tr><td colspan="7" class="empty">正在加载代理状态…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
 
-    <section class="screen" id="screen-nodes">
+  <section class="screen" id="screen-nodes">
+    <div class="panel">
       <div class="node-kpis">
-        <div class="node-kpi"><span>缓存池节点</span><strong id="all-node-total">0 / 0</strong></div>
-        <div class="node-kpi"><span>当前可用</span><strong id="all-node-available">0</strong></div>
-        <div class="node-kpi"><span>覆盖国家/地区</span><strong id="all-node-countries">0</strong></div>
-        <div class="node-kpi"><span>已分配代理</span><strong id="all-node-active">0 / 5</strong></div>
+        <div>缓存节点<strong id="all-node-total">–</strong></div>
+        <div>当前可用<strong id="all-node-available">–</strong></div>
+        <div>覆盖地区<strong id="all-node-countries">–</strong></div>
+        <div>已分配代理<strong id="all-node-active">–</strong></div>
       </div>
-      <div class="region-overview panel">
-        <div class="region-overview-head">
-          <div><h2>节点池地区分布</h2><div class="muted">按国家/地区汇总当前节点池的可用情况</div></div>
-          <span class="muted" id="region-overview-summary">0 个地区</span>
-        </div>
-        <div class="region-grid" id="region-overview-grid">
-          <div class="region-empty">节点池中暂无地区数据</div>
+      <details class="regions">
+        <summary><svg class="icon"><use href="#i-globe"/></svg>地区分布<span class="muted" id="region-overview-summary"></span><svg class="icon"><use href="#i-chevron"/></svg></summary>
+        <div class="region-grid" id="region-overview-grid"></div>
+      </details>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <h2>VPNGate 节点</h2>
+        <div class="toolbar">
+          <button class="btn" id="test-cache-nodes"><svg class="icon"><use href="#i-activity"/></svg><span>连接测试</span></button>
+          <button class="btn btn-primary" id="refresh-all-nodes"><svg class="icon"><use href="#i-refresh"/></svg><span>更新节点</span></button>
         </div>
       </div>
-      <div class="panel">
-        <div class="panel-head">
-          <div><h2>VPNGate 节点仓库</h2><div class="node-source" id="node-source-message">节点池节点列表</div></div>
-          <div class="toolbar"><button class="btn" id="test-cache-nodes">连接测试</button><button class="btn btn-primary" id="refresh-all-nodes">更新节点</button></div>
+      <p class="node-source" id="node-source-message"></p>
+      <div class="filters pool-filters">
+        <label class="search"><svg class="icon"><use href="#i-search"/></svg><input type="search" class="input" id="all-node-search" aria-label="搜索节点" placeholder="搜索地区、IP、节点 ID 或运营商"></label>
+        <select class="input" id="all-node-country"><option value="all">全部地区</option></select>
+        <select class="input" id="all-node-type"><option value="all">全部 IP 类型</option><option value="residential">住宅 / 移动</option><option value="hosting">数据中心</option></select>
+        <select class="input" id="all-node-status"><option value="all">全部状态</option><option value="available">可用</option><option value="queued">排队中</option><option value="testing">检测中</option><option value="unavailable">不可用</option></select>
+      </div>
+      <div class="result-bar">
+        <span class="muted" id="all-node-result-count" role="status"></span>
+        <label class="switch-row"><input type="checkbox" id="all-columns"><span>显示全部列</span></label>
+      </div>
+      <div class="table-wrap">
+        <table class="resizable-table compact" id="pool-table" aria-label="节点池列表">
+          <thead><tr><th>地区</th><th>节点地址</th><th>IP 类型</th><th>实测延迟</th><th>上次检测</th><th>运营商</th><th>状态 / 分配</th><th>最近拉取</th><th>协议</th><th>官方 Ping</th><th>会话</th><th>线路评分</th></tr></thead>
+          <tbody id="all-node-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="screen" id="screen-proxy">
+    <div class="panel">
+      <div class="panel-head">
+        <h2 id="proxy-heading">代理配置</h2>
+        <div class="toolbar">
+          <button class="btn" id="test-proxy"><svg class="icon"><use href="#i-activity"/></svg>检测出口</button>
+          <button class="btn btn-danger" id="disconnect-proxy">断开并停用</button>
         </div>
-        <div class="panel-body" style="padding-bottom:12px">
-          <div class="toolbar">
-            <input class="input" id="all-node-search" placeholder="搜索国家、IP、节点 ID、运营商">
-            <select class="input" id="all-node-country" style="width:170px"><option value="all">全部地区</option></select>
-            <select class="input" id="all-node-type" style="width:150px"><option value="all">全部IP类型</option><option value="residential">住宅 / 移动</option><option value="hosting">数据中心</option></select>
-            <select class="input" id="all-node-status" style="width:145px"><option value="all">全部状态</option><option value="available">可用</option><option value="queued">排队中</option><option value="testing">检测中</option><option value="unavailable">不可用</option></select>
-            <span class="muted" id="all-node-result-count" style="margin-left:auto"></span>
+      </div>
+      <div class="panel-body">
+        <div class="form-grid">
+          <div class="field"><label for="preferred-country">优先地区</label><select class="input" id="preferred-country"><option value="">自动选择</option></select></div>
+          <div class="field"><label for="routing-ip-type">出口 IP 类型</label><select class="input" id="routing-ip-type"><option value="all">全部</option><option value="residential">住宅 / 移动</option><option value="hosting">数据中心</option></select></div>
+          <fieldset class="field"><legend>节点失效策略</legend>
+            <div class="mode-toggle">
+              <label><input type="radio" name="switch-mode" value="auto" checked><span>自动切换</span></label>
+              <label><input type="radio" name="switch-mode" value="fixed"><span>固定选中</span></label>
+            </div>
+          </fieldset>
+          <div class="field"><label for="slot-enabled">自动保持连接</label><label class="switch-row"><input type="checkbox" id="slot-enabled" checked><span>启用代理端口</span></label></div>
+        </div>
+        <div class="slot-save"><span class="muted" id="slot-hint"></span><button class="btn btn-primary" id="save-slot">保存并应用</button></div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <h2>节点列表</h2>
+        <button class="btn" id="refresh-nodes"><svg class="icon"><use href="#i-refresh"/></svg><span>更新节点</span></button>
+      </div>
+      <div class="filters proxy-filters">
+        <label class="search"><svg class="icon"><use href="#i-search"/></svg><input type="search" class="input" id="node-search" aria-label="搜索代理节点" placeholder="搜索地区、IP 或运营商"></label>
+        <select class="input" id="node-status"><option value="all">全部状态</option><option value="available">可用</option><option value="queued">排队中</option><option value="testing">检测中</option><option value="unavailable">不可用</option></select>
+        <span class="muted" id="node-filter-summary" role="status"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="resizable-table" aria-label="代理可选节点">
+          <thead><tr><th>地区</th><th>节点地址</th><th>IP 类型</th><th>延迟</th><th>上次检测</th><th>状态</th><th>占用</th><th>操作</th></tr></thead>
+          <tbody id="node-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="screen" id="screen-logs">
+    <div class="panel log-panel">
+      <div class="filters log-filters">
+        <label class="search"><svg class="icon"><use href="#i-search"/></svg><input type="search" class="input" id="log-search" aria-label="搜索日志" placeholder="搜索模块、线程或消息"></label>
+        <select class="input" id="log-level"><option value="">全部级别</option><option value="INFO">信息</option><option value="WARNING">警告</option><option value="ERROR">错误</option></select>
+        <span class="muted" id="log-count" role="status">0 条日志</span>
+        <label class="switch-row"><input type="checkbox" id="log-auto-refresh" checked><span>自动刷新</span></label>
+      </div>
+      <div class="log-list" id="log-list" tabindex="0" aria-label="日志记录"><div class="empty">正在载入日志…</div></div>
+    </div>
+  </section>
+
+  <section class="screen" id="screen-settings">
+    <form class="settings-grid" id="settings-form">
+      <div>
+        <section class="panel">
+          <div class="panel-head"><h2>管理员账号</h2></div>
+          <div class="panel-body">
+            <div class="field"><label for="admin-username">用户名</label><input class="input" id="admin-username" autocomplete="username" required></div>
+            <div class="field"><label for="secret-path">安全访问路径</label><input class="input mono" id="secret-path" required></div>
+            <div class="field"><label for="current-admin-password">原密码</label><input class="input" type="password" id="current-admin-password" autocomplete="current-password" placeholder="修改账号、密码或访问路径时必填"></div>
+            <div class="password-pair">
+              <div class="field"><label for="admin-password">新密码</label><input class="input" type="password" id="admin-password" autocomplete="new-password" minlength="8" placeholder="至少 8 位，留空保持不变"></div>
+              <div class="field"><label for="admin-password-confirm">确认新密码</label><input class="input" type="password" id="admin-password-confirm" autocomplete="new-password" placeholder="再次输入新密码"></div>
+            </div>
           </div>
-        </div>
-        <div class="table-wrap">
-          <table class="resizable-table">
-            <thead><tr><th>国家/地区</th><th>节点地址</th><th>最近拉取</th><th>协议</th><th>IP 类型</th><th>官方 Ping</th><th>实测延迟</th><th>上次检测</th><th>会话</th><th>线路评分</th><th>运营商</th><th>状态 / 分配</th></tr></thead>
-            <tbody id="all-node-body"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <section class="screen" id="screen-proxy">
-      <div class="panel">
-        <div class="panel-head"><h2 id="proxy-heading">代理 1 配置</h2><div class="toolbar"><button class="btn btn-sm" id="test-proxy">检测出口</button><button class="btn btn-danger btn-sm" id="disconnect-proxy">断开</button></div></div>
-        <div class="panel-body">
-          <div class="form-grid">
-            <div class="field"><label>优先国家/地区</label><select class="input" id="preferred-country"><option value="">自动选择</option></select></div>
-            <div class="field"><label>出口 IP 类型</label><select class="input" id="routing-ip-type"><option value="all">全部</option><option value="residential">住宅 / 移动</option><option value="hosting">数据中心</option></select></div>
-            <div class="field"><label>节点失效策略</label><div class="mode-toggle"><label><input type="radio" name="switch-mode" value="auto" checked><span>自动切换</span></label><label><input type="radio" name="switch-mode" value="fixed"><span>固定选中</span></label></div></div>
-            <div class="field"><label>自动保持连接</label><div class="switch-row"><input type="checkbox" id="slot-enabled" checked><span>启用此代理端口</span></div></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>共享代理认证</h2></div>
+          <div class="panel-body">
+            <div class="field"><label for="proxy-username">代理用户名</label>
+              <div class="input-row">
+                <input class="input mono" type="password" id="proxy-username" autocomplete="off">
+                <button class="icon-btn" type="button" data-toggle-secret="proxy-username" aria-label="显示代理用户名" title="显示代理用户名"><svg class="icon"><use href="#i-eye"/></svg></button>
+                <button class="icon-btn" type="button" data-copy-secret="proxy-username" aria-label="复制代理用户名" title="复制代理用户名"><svg class="icon"><use href="#i-copy"/></svg></button>
+              </div>
+            </div>
+            <div class="field"><label for="proxy-password">代理密码</label>
+              <div class="input-row">
+                <input class="input mono" type="password" id="proxy-password" autocomplete="new-password">
+                <button class="icon-btn" type="button" data-toggle-secret="proxy-password" aria-label="显示代理密码" title="显示代理密码"><svg class="icon"><use href="#i-eye"/></svg></button>
+                <button class="icon-btn" type="button" data-copy-secret="proxy-password" aria-label="复制代理密码" title="复制代理密码"><svg class="icon"><use href="#i-copy"/></svg></button>
+              </div>
+              <p class="field-hint">五个端口共用这组凭据。清空用户名和密码后保存即可关闭认证。</p>
+            </div>
           </div>
-          <div class="toolbar" style="margin-top:15px"><button class="btn btn-primary" id="save-slot">保存并应用</button><span class="muted" id="slot-hint"></span></div>
-        </div>
+        </section>
       </div>
-      <div class="panel">
-        <div class="panel-head"><div><h2>节点列表</h2><div class="muted" id="node-filter-summary">跟随上方代理配置筛选</div></div><div class="toolbar"><input class="input" id="node-search" placeholder="搜索国家、IP、运营商"><select class="input" id="node-status" style="width:145px"><option value="all">全部状态</option><option value="available">可用</option><option value="queued">排队中</option><option value="testing">检测中</option><option value="unavailable">不可用</option></select><button class="btn" id="refresh-nodes">更新节点</button></div></div>
-        <div class="table-wrap"><table class="resizable-table"><thead><tr><th>地区</th><th>节点地址</th><th>IP 类型</th><th>延迟</th><th>上次检测</th><th>状态</th><th>占用</th><th>操作</th></tr></thead><tbody id="node-body"></tbody></table></div>
+      <div>
+        <section class="panel">
+          <div class="panel-head"><h2>节点缓存池</h2></div>
+          <div class="panel-body">
+            <div class="field"><label for="region-node-limit">每个地区的最大节点数</label><input class="input" type="number" min="1" max="200" required id="region-node-limit" value="10">
+              <p class="field-hint" id="node-cache-status"></p>
+            </div>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>节点检测性能</h2></div>
+          <div class="panel-body">
+            <div class="field"><label for="node-test-workers">检测并发数</label><input class="input" type="number" min="1" max="8" required id="node-test-workers" value="8">
+              <p class="field-hint">并发越高，检测越快，CPU 峰值也越高。下一批检测生效。</p>
+            </div>
+            <div class="field"><label for="max-scan-rows">API 最大候选数</label><input class="input" type="number" min="1" max="2000" required id="max-scan-rows" value="300">
+              <p class="field-hint">调低此值可减少临时隧道数量。下次更新节点生效。</p>
+            </div>
+            <div class="field"><label for="node-auto-retest-seconds">每节点自动重测间隔（秒）</label><input class="input" type="number" min="1" max="3600" required id="node-auto-retest-seconds" value="10">
+              <p class="field-hint">等待时间为节点数乘以此值。下一轮调度生效。</p>
+            </div>
+          </div>
+        </section>
+        <p class="notice">如需修改外部端口，请调整 Docker Compose 的端口映射。</p>
       </div>
-    </section>
-
-    <section class="screen" id="screen-logs">
-      <div class="panel log-panel">
-        <div class="panel-head">
-          <div><h2>运行日志</h2><div class="muted">集中显示系统、节点池、OpenVPN 与代理运行事件</div></div>
-          <div class="toolbar"><label class="switch-row"><input type="checkbox" id="log-auto-refresh" checked><span>自动刷新</span></label><button class="btn" id="refresh-logs">刷新</button></div>
-        </div>
-        <div class="panel-body log-filters">
-          <select class="input" id="log-level" style="width:150px"><option value="">全部级别</option><option value="INFO">信息</option><option value="WARNING">警告</option><option value="ERROR">错误</option></select>
-          <input class="input" id="log-search" placeholder="搜索模块、线程或消息">
-          <span class="muted" id="log-count">0 条日志</span>
-        </div>
-        <div class="log-list" id="log-list"><div class="empty">正在载入日志…</div></div>
-      </div>
-    </section>
-
-    <section class="screen" id="screen-settings">
-      <div class="notice">Docker容器端口请通过修改Docker Compose启动文件实现</div>
-      <div class="settings-grid">
-        <div class="panel"><div class="panel-head"><h2>用户管理</h2></div><div class="panel-body">
-          <div class="field"><label>用户名</label><input class="input" id="admin-username" autocomplete="username"></div>
-          <div class="field" style="margin-top:14px"><label>原密码</label><input class="input" type="password" id="current-admin-password" autocomplete="current-password" placeholder="修改用户信息时必填"></div>
-          <div class="field" style="margin-top:14px"><label>新密码</label><input class="input" type="password" id="admin-password" autocomplete="new-password" placeholder="留空保持不变"></div>
-          <div class="field" style="margin-top:14px"><label>再次输入新密码</label><input class="input" type="password" id="admin-password-confirm" autocomplete="new-password" placeholder="留空保持不变"></div>
-          <div class="field" style="margin-top:14px"><label>安全访问路径</label><input class="input mono" id="secret-path"></div>
-          <div class="field-hint">修改用户名、新密码或安全路径前，需要输入原密码。</div>
-        </div></div>
-        <div class="panel"><div class="panel-head"><h2>共享代理认证</h2></div><div class="panel-body">
-          <p class="muted" style="font-size:12px;margin-top:0">用户名和密码都留空则关闭认证。</p>
-          <div class="field"><label>代理用户名</label><div class="input-row"><input class="input mono" type="password" id="proxy-username" autocomplete="off"><button class="icon-btn" type="button" data-toggle-secret="proxy-username" title="显示/隐藏">👁</button><button class="icon-btn" type="button" data-copy-secret="proxy-username" title="复制">⧉</button></div></div>
-          <div class="field" style="margin-top:14px"><label>代理密码</label><div class="input-row"><input class="input mono" type="password" id="proxy-password" autocomplete="new-password"><button class="icon-btn" type="button" data-toggle-secret="proxy-password" title="显示/隐藏">👁</button><button class="icon-btn" type="button" data-copy-secret="proxy-password" title="复制">⧉</button></div><div class="field-hint">密码会从已保存配置中读取；清空用户名和密码后保存可关闭代理认证。</div></div>
-        </div></div>
-        <div class="panel"><div class="panel-head"><h2>节点缓存池</h2></div><div class="panel-body">
-          <div class="field"><label>每个国家/地区的最大节点数</label><input class="input" type="number" min="1" max="200" step="1" id="region-node-limit" value="10"></div>
-          <div class="field-hint">各地区独立计算上限，避免日本、韩国等节点较多的地区占满整个节点池。</div>
-          <div class="muted" id="node-cache-status" style="font-size:12px;margin-top:10px">当前占用 0；每地区最多 10</div>
-        </div></div>
-        <div class="panel"><div class="panel-head"><h2>节点检测性能</h2></div><div class="panel-body">
-          <div class="field"><label>节点检测并发数</label><input class="input" type="number" min="1" max="8" step="1" id="node-test-workers" value="8"></div>
-          <div class="field-hint">下一批检测生效。数值越大检测越快，但 CPU 峰值越高。</div>
-          <div class="field" style="margin-top:14px"><label>API 最大候选数</label><input class="input" type="number" min="1" max="2000" step="1" id="max-scan-rows" value="300"></div>
-          <div class="field-hint">下一次更新节点生效。数值越小需要建立的临时隧道越少。</div>
-          <div class="field" style="margin-top:14px"><label>每节点自动重测间隔（秒）</label><input class="input" type="number" min="1" max="3600" step="1" id="node-auto-retest-seconds" value="10"></div>
-          <div class="field-hint">后台等待时间为“当前节点数 × 此值”，下一轮调度时生效。</div>
-        </div></div>
-      </div>
-    </section>
-  </main>
-</div>
-<div class="toast" id="toast"></div>
-
+    </form>
+  </section>
+</main>
+<div class="toast" id="toast" role="status"></div>
 <script src="app.js"></script>
 </body>
 </html>
