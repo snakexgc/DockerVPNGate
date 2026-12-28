@@ -18,10 +18,52 @@ DOH_RESOLVERS = (
 )
 PLAIN_DNS_RESOLVERS = ("1.1.1.1", "8.8.8.8", "223.5.5.5")
 DNS_QUERY_TIMEOUT_SECONDS = 2.0
+DNS_RESOLUTION_TIMEOUT_SECONDS = 6.0
 DNS_CACHE_TTL_SECONDS = 60.0
+DNS_FAILURE_TTL_SECONDS = 2.0
 DNS_CACHE_MAX_ENTRIES = 1024
+RELAY_BUFFER_BYTES = 65536
+RELAY_IDLE_SECONDS = 120.0
+
+
+class _DNSLookup:
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.answer: str | None = None
+
+
 dns_cache_lock = threading.RLock()
-dns_cache: dict[tuple[str, str], tuple[float, str]] = {}
+dns_cache: dict[tuple[str, str], tuple[float, str | None]] = {}
+_dns_lookups: dict[tuple[str, str], _DNSLookup] = {}
+_doh_context_lock = threading.Lock()
+_doh_context: ssl.SSLContext | None = None
+
+
+def invalidate_dns_cache(interface: str) -> None:
+    """Detach old lookups and wake their waiters when a tunnel is replaced."""
+    with dns_cache_lock:
+        for key in list(dns_cache):
+            if key[0] == interface:
+                del dns_cache[key]
+        for key in list(_dns_lookups):
+            if key[0] == interface:
+                _dns_lookups.pop(key).done.set()
+
+
+def _doh_ssl_context() -> ssl.SSLContext:
+    global _doh_context
+    with _doh_context_lock:
+        if _doh_context is None:
+            _doh_context = ssl.create_default_context()
+        return _doh_context
+
+
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Connection deadline exceeded")
+    return remaining
+
 
 def parse_positive_int(value: str | None, default: int) -> int:
     try:
@@ -226,7 +268,7 @@ def decode_chunked_body(body: bytes) -> bytes | None:
         return None
 
 
-def parse_doh_http_response(response: bytes) -> bytes | None:
+def parse_doh_http_response(response: bytes, *, eof: bool = True) -> bytes | None:
     headers_raw, separator, body = response.partition(b"\r\n\r\n")
     if not separator:
         return None
@@ -247,10 +289,10 @@ def parse_doh_http_response(response: bytes) -> bytes | None:
             expected = int(content_length)
         except ValueError:
             return None
-        if len(body) < expected:
+        if expected < 0 or len(body) < expected:
             return None
         return body[:expected]
-    return body
+    return body if eof else None
 
 
 def doh_query_over_interface(
@@ -261,6 +303,7 @@ def doh_query_over_interface(
     timeout: float,
     interface: str | None,
 ) -> str | None:
+    deadline = time.monotonic() + timeout
     query = build_dns_query(host, qtype)
     if query is None:
         return None
@@ -276,11 +319,13 @@ def doh_query_over_interface(
     tls_sock = None
     try:
         raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        raw_sock.settimeout(timeout)
         if interface is not None and not bind_socket_to_interface(raw_sock, interface):
             return None
+        raw_sock.settimeout(_remaining(deadline))
         raw_sock.connect((bootstrap_ip, parsed_endpoint.port or 443))
-        tls_sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=parsed_endpoint.hostname)
+        context = _doh_ssl_context()
+        raw_sock.settimeout(_remaining(deadline))
+        tls_sock = context.wrap_socket(raw_sock, server_hostname=parsed_endpoint.hostname)
         raw_sock = None
         request = (
             f"POST {path} HTTP/1.1\r\n"
@@ -291,21 +336,21 @@ def doh_query_over_interface(
             "User-Agent: DockerVPNGate/1.0\r\n"
             "Connection: close\r\n\r\n"
         ).encode("ascii") + packet
+        tls_sock.settimeout(_remaining(deadline))
         tls_sock.sendall(request)
-        chunks = []
-        total = 0
-        while total <= 65536:
-            chunk = tls_sock.recv(min(16384, 65537 - total))
+        response = bytearray()
+        while True:
+            tls_sock.settimeout(_remaining(deadline))
+            chunk = tls_sock.recv(min(16384, 65537 - len(response)))
+            response.extend(chunk)
+            if len(response) > 65536:
+                return None
+            # A framed response can be complete before the server closes TLS.
+            dns_response = parse_doh_http_response(bytes(response), eof=not chunk)
+            if dns_response is not None:
+                return parse_dns_answer(dns_response, tx_id, qtype)
             if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-        if total > 65536:
-            return None
-        dns_response = parse_doh_http_response(b"".join(chunks))
-        if dns_response is None:
-            return None
-        return parse_dns_answer(dns_response, tx_id, qtype)
+                return None
     except (OSError, ssl.SSLError, ValueError):
         return None
     finally:
@@ -318,6 +363,7 @@ def doh_query_over_interface(
 
 
 def dns_query_over_interface(host: str, qtype: int, dns_server: str, timeout: float, interface: str) -> str | None:
+    deadline = time.monotonic() + timeout
     query = build_dns_query(host, qtype)
     if query is None:
         return None
@@ -325,10 +371,11 @@ def dns_query_over_interface(host: str, qtype: int, dns_server: str, timeout: fl
     sock = None
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(timeout)
         if not bind_socket_to_interface(sock, interface):
             return None
+        sock.settimeout(_remaining(deadline))
         sock.sendto(packet, (dns_server, 53))
+        sock.settimeout(_remaining(deadline))
         response, _ = sock.recvfrom(4096)
         return parse_dns_answer(response, tx_id, qtype)
     except OSError:
@@ -341,7 +388,36 @@ def dns_query_over_interface(host: str, qtype: int, dns_server: str, timeout: fl
                 pass
 
 
-def resolve_dns_over_interface(host: str, interface: str, timeout: float = DNS_QUERY_TIMEOUT_SECONDS) -> str | None:
+def _query_resolvers(host: str, interface: str, deadline: float, lookup: _DNSLookup) -> str | None:
+    # Keep the configured order. Reserve time for fallback even if a resolver
+    # silently drops traffic. DoH also needs a TCP and a TLS handshake.
+    resolvers: list[tuple[str | None, str, int]] = [(endpoint, ip, 3) for endpoint, ip in DOH_RESOLVERS]
+    resolvers.extend((None, ip, 1) for ip in PLAIN_DNS_RESOLVERS)
+    weight_left = sum(weight for _, _, weight in resolvers)
+    for endpoint, ip, weight in resolvers:
+        now = time.monotonic()
+        if now >= deadline or lookup.done.is_set():
+            return None
+        resolver_deadline = now + (deadline - now) * weight / weight_left
+        weight_left -= weight
+        for qtype in (1, 28):
+            budget = min(DNS_QUERY_TIMEOUT_SECONDS, resolver_deadline - time.monotonic())
+            if budget <= 0 or lookup.done.is_set():
+                break
+            if endpoint is None:
+                answer = dns_query_over_interface(host, qtype, ip, budget, interface)
+            else:
+                answer = doh_query_over_interface(host, qtype, endpoint, ip, budget, interface)
+            if answer:
+                return answer
+    return None
+
+
+def resolve_dns_over_interface(
+    host: str, interface: str, timeout: float = DNS_RESOLUTION_TIMEOUT_SECONDS,
+) -> str | None:
+    """Resolve on this tunnel only, with one time budget for the entire chain."""
+    deadline = time.monotonic() + timeout
     try:
         socket.inet_pton(socket.AF_INET, host)
         return host
@@ -354,45 +430,49 @@ def resolve_dns_over_interface(host: str, interface: str, timeout: float = DNS_Q
         pass
 
     cache_key = (interface, host.rstrip(".").lower())
-    now = time.monotonic()
     with dns_cache_lock:
         cached = dns_cache.get(cache_key)
-        if cached and cached[0] > now:
+        if cached and cached[0] > time.monotonic():
             return cached[1]
         dns_cache.pop(cache_key, None)
+        lookup = _dns_lookups.get(cache_key)
+        owner = lookup is None
+        if lookup is None:
+            lookup = _dns_lookups[cache_key] = _DNSLookup()
 
-    resolved_ip = None
-    for endpoint, bootstrap_ip in DOH_RESOLVERS:
-        for qtype in (1, 28):
-            resolved_ip = doh_query_over_interface(host, qtype, endpoint, bootstrap_ip, timeout, interface)
-            if resolved_ip:
-                break
-        if resolved_ip:
-            break
+    if not owner:
+        if lookup.done.wait(max(0.0, deadline - time.monotonic())):
+            return lookup.answer
+        return None
 
-    if not resolved_ip:
-        for dns_server in PLAIN_DNS_RESOLVERS:
-            for qtype in (1, 28):
-                resolved_ip = dns_query_over_interface(host, qtype, dns_server, timeout, interface)
-                if resolved_ip:
-                    break
-            if resolved_ip:
-                break
-
-    if resolved_ip:
+    completed = False
+    try:
+        answer = _query_resolvers(host, interface, deadline, lookup)
+        completed = True
+    finally:
         with dns_cache_lock:
-            completion_time = time.monotonic()
-            expired_keys = [key for key, value in dns_cache.items() if value[0] <= completion_time]
-            for key in expired_keys:
-                dns_cache.pop(key, None)
-            while len(dns_cache) >= DNS_CACHE_MAX_ENTRIES:
-                dns_cache.pop(next(iter(dns_cache)))
-            dns_cache[cache_key] = (completion_time + DNS_CACHE_TTL_SECONDS, resolved_ip)
-    return resolved_ip
+            # Identity guards against a previous tunnel's delayed response
+            # overwriting a newer lookup for the same interface and hostname.
+            if _dns_lookups.get(cache_key) is lookup:
+                del _dns_lookups[cache_key]
+                now = time.monotonic()
+                if completed and now < deadline:
+                    lookup.answer = answer
+                lookup.done.set()
+                # A caller with an unusually short deadline must not cache
+                # its timeout as a failure for all other callers.
+                if completed and (now < deadline or timeout >= DNS_RESOLUTION_TIMEOUT_SECONDS):
+                    ttl = DNS_CACHE_TTL_SECONDS if lookup.answer else DNS_FAILURE_TTL_SECONDS
+                    while len(dns_cache) >= DNS_CACHE_MAX_ENTRIES:
+                        dns_cache.pop(next(iter(dns_cache)))
+                    dns_cache[cache_key] = (now + ttl, lookup.answer)
+    return lookup.answer
+
 
 def create_connection(address: tuple[str, int], interface: str, timeout: float = 20) -> socket.socket:
+    deadline = time.monotonic() + timeout
     host, port = address
-    resolved_ip = resolve_dns_over_interface(host, interface)
+    resolved_ip = resolve_dns_over_interface(host, interface, min(timeout, DNS_RESOLUTION_TIMEOUT_SECONDS))
     if not resolved_ip:
         raise OSError(
             f"[错误代码 3011] [ERR_TUN_DNS_FAILED] 无法通过 {interface} 解析目标域名 {host}；"
@@ -413,9 +493,10 @@ def create_connection(address: tuple[str, int], interface: str, timeout: float =
 
     sock = socket.socket(af, socket.SOCK_STREAM)
     try:
-        sock.settimeout(timeout)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode("utf-8"))
+        sock.settimeout(_remaining(deadline))
         sock.connect(socket_address)
+        sock.settimeout(timeout)
         return sock
     except OSError as exc:
         if "operation not permitted" in str(exc).lower() or exc.errno == 1:
@@ -426,17 +507,64 @@ def create_connection(address: tuple[str, int], interface: str, timeout: float =
         raise exc
 
 def relay(left: socket.socket, right: socket.socket) -> None:
-    sockets = [left, right]
-    while True:
-        readable, _, errored = select.select(sockets, [], sockets, 120)
-        if errored or not readable:
-            return
-        for source in readable:
-            target = right if source is left else left
-            data = source.recv(65536)
-            if not data:
+    """Forward both directions with at most one unsent chunk per destination."""
+    peers = {left: right, right: left}
+    timeouts = {sock: sock.gettimeout() for sock in peers}
+    reading = set(peers)
+    pending: dict[socket.socket, memoryview] = {}
+    deadlines: dict[socket.socket, float] = {}
+    try:
+        for sock in peers:
+            sock.setblocking(False)
+        while reading or pending:
+            # Backpressure only pauses reads in the affected direction.
+            readers = [sock for sock in reading if peers[sock] not in pending]
+            wait = RELAY_IDLE_SECONDS
+            if deadlines:
+                wait = min(wait, min(deadlines.values()) - time.monotonic())
+                if wait <= 0:
+                    return
+            readable, writable, errored = select.select(readers, list(pending), list(peers), wait)
+            if errored or not (readable or writable):
                 return
-            target.sendall(data)
+            for source in readable:
+                target = peers[source]
+                try:
+                    data = source.recv(RELAY_BUFFER_BYTES)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    # All data from source has already been written. Preserve
+                    # the reverse direction for a response after a half-close.
+                    reading.remove(source)
+                    target.shutdown(socket.SHUT_WR)
+                    continue
+                pending[target] = memoryview(data)
+                writable.append(target)  # Attempt the first write immediately.
+            for target in writable:
+                chunk = pending[target]
+                try:
+                    sent = target.send(chunk)
+                    if sent == 0:
+                        return
+                except BlockingIOError:
+                    sent = 0
+                if sent == len(chunk):
+                    del pending[target]
+                    deadlines.pop(target, None)
+                else:
+                    pending[target] = chunk[sent:]
+                    if target not in deadlines:
+                        deadlines[target] = time.monotonic() + (timeouts[target] or RELAY_IDLE_SECONDS)
+    except OSError:
+        # A peer reset the established stream. The caller closes both sockets.
+        return
+    finally:
+        for sock, timeout in timeouts.items():
+            try:
+                sock.settimeout(timeout)
+            except OSError:
+                pass
 
 def socks5_client(client: socket.socket, first_byte: bytes, interface: str) -> None:
     upstream = None
@@ -673,7 +801,13 @@ def start_proxy_server(host: str, port: int, interface: str = "tun0") -> None:
                 finally:
                     proxy_connection_sem.release()
 
-            threading.Thread(target=run_client, daemon=True).start()
+            try:
+                threading.Thread(target=run_client, daemon=True).start()
+            except Exception:
+                # Ownership is transferred to run_client only on successful start.
+                proxy_connection_sem.release()
+                client.close()
+                raise
         except Exception as e:
             print(f"[ERROR] Proxy accept failed: {e}", flush=True)
             time.sleep(0.5)

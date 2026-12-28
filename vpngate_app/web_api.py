@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -13,7 +14,12 @@ from types import ModuleType
 from typing import Any
 
 APP: ModuleType
-ROUTINE_POLL_ENDPOINTS = ("/api/dashboard", "/api/gateway_status", "/api/traffic", "/api/logs")
+ROUTINE_POLL_ENDPOINTS = ("/api/dashboard", "/api/gateway_status", "/api/traffic", "/api/logs", "/api/nodes")
+_NODE_ETAG_PREFIX = uuid.uuid4().hex
+
+
+def _etag(content: bytes) -> str:
+    return '"' + hashlib.sha256(content).hexdigest() + '"'
 
 
 def is_routine_successful_poll(command: str, request_path: str, status: Any) -> bool:
@@ -39,8 +45,8 @@ def bounded_int_setting(
     label: str,
 ) -> int:
     try:
-        value = int(payload.get(key, config.get(key, default)))
-    except (TypeError, ValueError):
+        value = int(str(payload.get(key, config.get(key, default))))
+    except ValueError:
         raise ValueError(f"{label}必须是整数")
     if not minimum <= value <= maximum:
         raise ValueError(f"{label}必须在 {minimum} 到 {maximum} 之间")
@@ -110,16 +116,38 @@ class Handler(BaseHTTPRequestHandler):
             return
         print(f"[{self.log_date_time_string()}] {format % args}", flush=True)
 
-    def send_bytes(self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK) -> None:
+    def send_bytes(
+        self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK, *, etag: str = "",
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if etag:
+            self.send_header("ETag", etag)
         self.end_headers()
         self.wfile.write(body)
 
     def send_json(self, data: Any, status: HTTPStatus = HTTPStatus.OK) -> None:
         self.send_bytes(json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", status)
+
+    def not_modified(self, etag: str) -> bool:
+        supplied = self.headers.get("If-None-Match", "")
+        if not any(item.strip().removeprefix("W/") in ("*", etag) for item in supplied.split(",")):
+            return False
+        self.send_response(HTTPStatus.NOT_MODIFIED)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        return True
+
+    def send_poll_result(self, data: Any, etag: str = "") -> None:
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if not etag:
+            etag = _etag(body)
+            if self.not_modified(etag):
+                return
+        self.send_bytes(body, "application/json; charset=utf-8", etag=etag)
 
     def read_request_body(self, max_bytes: int = 65536) -> bytes:
         length = APP.parse_int(self.headers.get("Content-Length"))
@@ -162,7 +190,6 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, **APP.traffic_state_payload()})
         elif effective_path == "/api/settings":
             config = APP.load_ui_config()
-            region_limit = int(config.get("region_node_limit", APP.DEFAULT_REGION_NODE_LIMIT))
             nodes = APP.read_nodes()
             self.send_json({
                 "ok": True,
@@ -170,18 +197,26 @@ class Handler(BaseHTTPRequestHandler):
                 "secret_path": config.get("secret_path", ""),
                 "proxy_username": config.get("proxy_username", ""),
                 "proxy_password": config.get("proxy_password", ""),
-                "region_node_limit": region_limit,
+                **APP.node_pool_payload(config, len(APP.country_choice_payloads(nodes))),
                 "node_test_workers": APP.configured_node_test_workers(config),
                 "max_scan_rows": APP.configured_max_scan_rows(config),
                 "node_auto_retest_seconds_per_node": APP.configured_node_retest_seconds(config),
-                "node_cache_size": region_limit * len(APP.country_choice_payloads(nodes)),
                 "node_cache_count": len(nodes),
+                "available_node_count": sum(map(APP.verified_available, nodes)),
             })
         elif effective_path == "/api/nodes":
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             try:
                 index = APP.proxy_slot_index((query.get("slot") or ["1"])[0])
-                self.send_json({"ok": True, "slot": index + 1, "nodes": APP.public_nodes_for_slot(index)})
+                revision = getattr(APP, "public_nodes_revision", None)
+                etag = ""
+                if revision:
+                    # Capture the version before building the list. A concurrent probe
+                    # must never label an older response with the newer version.
+                    etag = _etag(repr((_NODE_ETAG_PREFIX, index, revision(index))).encode("utf-8"))
+                    if self.not_modified(etag):
+                        return
+                self.send_poll_result({"ok": True, "slot": index + 1, "nodes": APP.public_nodes_for_slot(index)}, etag)
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
         elif effective_path.startswith("/configs/"):
@@ -196,7 +231,7 @@ class Handler(BaseHTTPRequestHandler):
             level = str((query.get("level") or [""])[0]).upper()
             search = str((query.get("search") or [""])[0]).strip()
             limit = max(1, min(2000, APP.parse_int((query.get("limit") or ["500"])[0]) or 500))
-            self.send_json({"ok": True, "logs": APP.read_log_entries(limit=limit, level=level, search=search)})
+            self.send_poll_result({"ok": True, "logs": APP.read_log_entries(limit=limit, level=level, search=search)})
         else:
             self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
@@ -271,13 +306,18 @@ class Handler(BaseHTTPRequestHandler):
                 secret_path = str(payload.get("secret_path") or "").strip()
                 proxy_username = str(payload.get("proxy_username") or "").strip()
                 proxy_password = str(payload.get("proxy_password") or "")
-                try:
-                    region_node_limit = int(payload.get(
-                        "region_node_limit",
-                        config.get("region_node_limit", APP.DEFAULT_REGION_NODE_LIMIT),
-                    ))
-                except (TypeError, ValueError):
-                    raise ValueError("每地区节点上限必须是整数")
+                old_pool = APP.configured_node_pool(config)
+                node_pool_mode = payload.get("node_pool_mode", old_pool[0])
+                if node_pool_mode not in APP.NODE_POOL_MODES:
+                    raise ValueError("无效的节点池保留模式")
+                region_node_limit = bounded_int_setting(
+                    payload, config, "region_node_limit", APP.DEFAULT_REGION_NODE_LIMIT,
+                    APP.MIN_REGION_NODE_LIMIT, APP.MAX_REGION_NODE_LIMIT, "每地区节点上限",
+                )
+                global_node_limit = bounded_int_setting(
+                    payload, config, "global_node_limit", APP.DEFAULT_GLOBAL_NODE_LIMIT,
+                    APP.MIN_GLOBAL_NODE_LIMIT, APP.MAX_GLOBAL_NODE_LIMIT, "全局可用节点上限",
+                )
                 node_test_workers = bounded_int_setting(
                     payload,
                     config,
@@ -322,10 +362,6 @@ class Handler(BaseHTTPRequestHandler):
                     or not old_password
                 ):
                     raise ValueError("修改用户信息前，请输入正确的原密码")
-                if not APP.MIN_REGION_NODE_LIMIT <= region_node_limit <= APP.MAX_REGION_NODE_LIMIT:
-                    raise ValueError(
-                        f"每地区节点上限必须在 {APP.MIN_REGION_NODE_LIMIT} 到 {APP.MAX_REGION_NODE_LIMIT} 之间"
-                    )
                 existing_proxy_username = str(config.get("proxy_username") or "")
                 existing_proxy_password = str(config.get("proxy_password") or "")
                 if proxy_username and not proxy_password:
@@ -335,10 +371,10 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("设置新的代理用户名时必须同时填写代理密码")
                 if not proxy_username and proxy_password:
                     raise ValueError("代理用户名和密码必须同时填写或同时留空")
-                old_region_node_limit = int(config.get("region_node_limit", APP.DEFAULT_REGION_NODE_LIMIT))
                 baseline_keys = (
                     "username", "password", "secret_path", "proxy_username", "proxy_password",
-                    "region_node_limit", "node_test_workers", "max_scan_rows",
+                    "node_pool_mode", "region_node_limit", "global_node_limit",
+                    "node_test_workers", "max_scan_rows",
                     "node_auto_retest_seconds_per_node",
                 )
                 baseline = {key: config.get(key) for key in baseline_keys}
@@ -352,16 +388,19 @@ class Handler(BaseHTTPRequestHandler):
                     latest["secret_path"] = secret_path
                     latest["proxy_username"] = proxy_username
                     latest["proxy_password"] = proxy_password
+                    latest["node_pool_mode"] = node_pool_mode
                     latest["region_node_limit"] = region_node_limit
+                    latest["global_node_limit"] = global_node_limit
                     latest["node_test_workers"] = node_test_workers
                     latest["max_scan_rows"] = max_scan_rows
                     latest["node_auto_retest_seconds_per_node"] = node_retest_seconds
 
-                config = APP.update_ui_config(commit_settings)
-                if region_node_limit != old_region_node_limit:
+                with APP.lock:
+                    config = APP.update_ui_config(commit_settings)
+                if APP.configured_node_pool(config) != old_pool:
                     threading.Thread(
                         target=APP.resize_node_cache_when_idle,
-                        args=(region_node_limit,),
+                        name="resize-node-pool",
                         daemon=True,
                     ).start()
                 APP.proxy_server.set_proxy_credentials(proxy_username, proxy_password)
@@ -373,7 +412,9 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True,
                     "reauth_required": reauth,
                     "secret_path": secret_path,
+                    "node_pool_mode": node_pool_mode,
                     "region_node_limit": region_node_limit,
+                    "global_node_limit": global_node_limit,
                     "node_test_workers": node_test_workers,
                     "max_scan_rows": max_scan_rows,
                     "node_auto_retest_seconds_per_node": node_retest_seconds,
@@ -443,7 +484,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": True, "running": True, "message": "节点维护正在运行"})
                 else:
                     APP.schedule_node_refresh()
-                    self.send_json({"ok": True, "running": True, "message": "已开始拉取；新旧节点全量检测后再按地区更新节点池"})
+                    self.send_json({"ok": True, "running": True, "message": "已开始拉取，新旧节点全量检测后将按当前设置更新节点池"})
 
             elif effective_path == "/api/nodes/test-cache":
                 if APP.node_test_is_active() or APP.node_test_start_pending.is_set():

@@ -400,12 +400,16 @@ def save_ip_cache(cache: dict[str, dict[str, Any]]) -> None:
         except Exception:
             pass
 
-def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
+def enrich_ip_info(
+    nodes: list[dict[str, Any]], *, cancel_event: threading.Event | None = None,
+) -> None:
     # 1. Read cache thread-safely
+    if cancel_event is not None and cancel_event.is_set():
+        return
     with ip_cache_lock:
         cache = load_ip_cache()
 
-    ips_to_query = []
+    uncached: dict[str, None] = {}
     now = time.time()
 
     for node in nodes:
@@ -421,16 +425,20 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
             node["ip_type"] = cached.get("ip_type", "")
             node["quality"] = cached.get("quality", "")
         else:
-            if ip not in ips_to_query:
-                ips_to_query.append(ip)
+            uncached[ip] = None
 
-    if not ips_to_query:
+    if not uncached:
         return
 
-    # 2. Perform HTTP query outside lock
+    # 2. Bound consecutive failures without truncating healthy large batches.
+    # Preserve discovery order and keep successful earlier chunks.
+    ips_to_query = list(uncached)
+    consecutive_failures = 0
     new_entries = {}
     chunk_size = 100
     for i in range(0, len(ips_to_query), chunk_size):
+        if consecutive_failures >= 2 or (cancel_event is not None and cancel_event.is_set()):
+            break
         chunk = ips_to_query[i : i + chunk_size]
         payload = json.dumps(chunk).encode("utf-8")
         request = urllib.request.Request(
@@ -440,10 +448,14 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=15) as response:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
                 data = json.loads(response.read().decode("utf-8", errors="replace"))
                 if not isinstance(data, list):
+                    consecutive_failures += 1
                     continue
+                consecutive_failures = 0
                 for item in data:
                     if not isinstance(item, dict):
                         continue
@@ -479,6 +491,7 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
                         "cached_at": now,
                     }
         except Exception as e:
+            consecutive_failures += 1
             print(f"[enrich_ip_info] Query failed: {e}", flush=True)
 
     if not new_entries:

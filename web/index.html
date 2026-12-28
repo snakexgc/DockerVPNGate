@@ -111,8 +111,8 @@
   <section class="screen" id="screen-nodes">
     <div class="panel">
       <div class="node-kpis">
-        <div>缓存节点<strong id="all-node-total">–</strong></div>
-        <div>当前可用<strong id="all-node-available">–</strong></div>
+        <div><span id="all-node-mode">缓存节点</span><strong id="all-node-total">–</strong></div>
+        <div><span id="all-node-available-label">当前可用</span><strong id="all-node-available">–</strong></div>
         <div>覆盖地区<strong id="all-node-countries">–</strong></div>
         <div>已分配代理<strong id="all-node-active">–</strong></div>
       </div>
@@ -140,6 +140,7 @@
         <span class="muted" id="all-node-result-count" role="status"></span>
         <label class="switch-row"><input type="checkbox" id="all-columns"><span>显示全部列</span></label>
       </div>
+      <nav id="pool-pages" class="node-pages" aria-label="节点池分页" hidden></nav>
       <div class="table-wrap">
         <table class="resizable-table compact" id="pool-table" aria-label="节点池列表">
           <thead><tr><th>地区</th><th>节点地址</th><th>IP 类型</th><th>实测延迟</th><th>上次检测</th><th>运营商</th><th>状态 / 分配</th><th>最近拉取</th><th>协议</th><th>官方 Ping</th><th>会话</th><th>线路评分</th></tr></thead>
@@ -183,6 +184,7 @@
         <select class="input" id="node-status"><option value="all">全部状态</option><option value="available">可用</option><option value="queued">排队中</option><option value="testing">检测中</option><option value="unavailable">不可用</option></select>
         <span class="muted" id="node-filter-summary" role="status"></span>
       </div>
+      <nav id="proxy-pages" class="node-pages" aria-label="代理节点分页" hidden></nav>
       <div class="table-wrap">
         <table class="resizable-table" aria-label="代理可选节点">
           <thead><tr><th>地区</th><th>节点地址</th><th>IP 类型</th><th>延迟</th><th>上次检测</th><th>状态</th><th>占用</th><th>操作</th></tr></thead>
@@ -242,10 +244,28 @@
       </div>
       <div>
         <section class="panel">
-          <div class="panel-head"><h2>节点缓存池</h2></div>
+          <div class="panel-head"><h2>节点缓存池</h2><span class="muted" id="pool-unsaved" hidden>尚未保存</span></div>
           <div class="panel-body">
-            <div class="field"><label for="region-node-limit">每个地区的最大节点数</label><input class="input" type="number" min="1" max="200" required id="region-node-limit" value="10">
-              <p class="field-hint" id="node-cache-status"></p>
+            <fieldset class="field" id="node-pool-mode">
+              <legend>节点保留方式</legend>
+              <div class="mode-toggle">
+                <label><input id="pool-mode-region" type="radio" name="node-pool-mode" value="region" checked><span>按地区保留</span></label>
+                <label><input id="pool-mode-global" type="radio" name="node-pool-mode" value="global"><span>按总数保留</span></label>
+              </div>
+            </fieldset>
+            <div class="field">
+              <label for="region-node-limit">每地区保留数量（1–200）</label>
+              <input class="input" type="number" min="1" max="200" step="1" required id="region-node-limit" value="10" aria-describedby="region-node-hint">
+              <p class="field-hint" id="region-node-hint">各地区独立计算名额，优先保留可用节点。</p>
+            </div>
+            <div class="field" hidden>
+              <label for="global-node-limit">全局可用节点目标数量（1–2000）</label>
+              <input class="input" type="number" min="1" max="2000" step="1" required disabled id="global-node-limit" value="200" aria-describedby="global-node-hint">
+              <p class="field-hint" id="global-node-hint">跨地区按实测延迟升序保留可用节点。数量不足时按实际保留，部分地区可能无节点。</p>
+            </div>
+            <div class="pool-policy">
+              <p id="node-cache-status" role="status"><span id="pool-saved-mode"></span> <span id="pool-saved-count"></span></p>
+              <p class="field-hint">使用中、预留和固定节点会保留，实际数量可能超过目标。保存后后台会调整现有缓存。如需补充节点，请在节点池点击“更新节点”。</p>
             </div>
           </div>
         </section>

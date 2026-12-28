@@ -5,20 +5,29 @@ let currentScreen = "system";
 let nodes = [];
 let toastTimer = null;
 let nodeUpdateEpoch = 0;
+let maintenancePolls = 0;
+let dashboardEpoch = 0, dashboardRequests = 0;
+let nodeEpoch = 0, nodeValidator = null;
 let trafficEpoch = 0;
+let trafficPending = false, trafficSerial = 0, lastTrafficApplied = 0;
 let singleNodeTestEpoch = 0;
 let settingsDirty = false;
+let settingsEdit = 0, settingsRequest = 0;
 let proxyFormDirty = false;
 let settingsSavedUsername = "";
 let settingsSavedSecretPath = "";
 
 function esc(value) { return String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 function showToast(message, error=false) { const el=$("toast"); el.textContent=message; el.className="toast show"+(error?" error":""); clearTimeout(toastTimer); toastTimer=setTimeout(()=>el.className="toast",3200); }
-async function api(path, options={}) {
-  const response = await fetch(`./api/${path}`, {headers:{"Content-Type":"application/json",...(options.headers||{})}, ...options});
+async function api(path, options={}, validator=null) {
+  const headers={"Content-Type":"application/json",...options.headers};
+  if(validator?.etag)headers["If-None-Match"]=validator.etag;
+  const response = await fetch(`./api/${path}`, {...options,headers});
+  if(response.status===304 && validator?.etag)return null;
   let body={}; try { body=await response.json(); } catch (_) {}
   if (response.status===401) { location.reload(); throw new Error("登录已失效"); }
   if (!response.ok || body.ok===false) throw new Error(body.error || `请求失败 (${response.status})`);
+  if(validator)validator.etag=response.headers.get("ETag")||"";
   return body;
 }
 function duration(seconds) {
@@ -35,7 +44,13 @@ function formatBytes(bytes) {
   return `${scaled.toFixed(scaled>=100?0:scaled>=10?1:2)} ${units[unit]}`;
 }
 function formatRate(bytes) { return `${formatBytes(bytes)}/s`; }
-function fetchTime(timestamp) { const value=Number(timestamp)||0; return value ? new Date(value*1000).toLocaleString("zh-CN",{hour12:false}) : "-"; }
+const dateTime=new Intl.DateTimeFormat("zh-CN",{
+  year:"numeric",month:"numeric",day:"numeric",hour:"numeric",minute:"numeric",second:"numeric",hour12:false
+});
+function fetchTime(timestamp) {
+  const value=Number(timestamp)||0;
+  return value && Math.abs(value)<=8.64e12 ? dateTime.format(value*1000) : "-";
+}
 function statusText(status) { return ({connected:"已连接",connecting:"连接中",degraded:"异常",disconnected:"未连接",disabled:"已停用"})[status]||status; }
 function countryChoice(value) {
   if(!value)return null;
@@ -118,7 +133,7 @@ function initializeResizableTables() {
   });
 }
 function activeElementId() { return document.activeElement?.dataset?.selectId || document.activeElement?.id || ""; }
-function settingsInputIds() { return ["current-admin-password","admin-username","admin-password","admin-password-confirm","secret-path","proxy-username","proxy-password","region-node-limit","node-test-workers","max-scan-rows","node-auto-retest-seconds"]; }
+function settingsInputIds() { return ["current-admin-password","admin-username","admin-password","admin-password-confirm","secret-path","proxy-username","proxy-password","pool-mode-region","pool-mode-global","region-node-limit","global-node-limit","node-test-workers","max-scan-rows","node-auto-retest-seconds"]; }
 function isSettingsFormActive() { return settingsInputIds().includes(activeElementId()); }
 function icon(name) {
   return `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
@@ -270,7 +285,7 @@ function renderExit(slot, sharedWarning) {
   $("policy-"+id).textContent=slot.switch_mode==="fixed"?"固定选中":"自动切换";
 }
 
-function renderSystem() {
+function renderSystem(includeTraffic=true) {
   const {slots,available_node_count:available,node_count:total}=dashboard;
   $("sum-online").textContent=slots.filter(slot=>slot.status==="connected").length;
   $("sum-slots").textContent=`/ ${slots.length}`;
@@ -291,7 +306,7 @@ function renderSystem() {
     ? "正在更新节点池，请稍候。"
     : "节点池为空，可在节点池中更新节点。");
   slots.forEach(slot=>renderExit(slot,shared));
-  updateTrafficDisplay({slots:slots.map(slot=>({id:slot.id,...slot.traffic}))});
+  if(includeTraffic)updateTrafficDisplay({slots:slots.map(slot=>({id:slot.id,...slot.traffic}))});
 }
 
 function isProxyFormActive() {
@@ -335,21 +350,43 @@ function fillProxyForm() {
   updateProxyReadonly();
   proxyFormDirty=false;
 }
+function createPager(id, render) {
+  const size=50, bar=$(id);
+  let page=0, filterKey="";
+  bar.innerHTML='<button type="button" class="btn btn-sm">上一页</button><span class="muted" aria-live="polite"></span><button type="button" class="btn btn-sm">下一页</button>';
+  const [previous,summary,next]=bar.children;
+  previous.onclick=()=>{page--; render();};
+  next.onclick=()=>{page++; render();};
+  return (items,filters)=>{
+    const key=JSON.stringify(filters);
+    if(filterKey!==key) { page=0; filterKey=key; }
+    const pages=Math.max(1,Math.ceil(items.length/size));
+    page=Math.max(0,Math.min(page,pages-1));
+    bar.hidden=pages===1;
+    previous.disabled=page===0;
+    next.disabled=page===pages-1;
+    summary.textContent=`第 ${page+1} / ${pages} 页`;
+    return items.slice(page*size,(page+1)*size);
+  };
+}
+const proxyPage=createPager("proxy-pages",renderNodes);
+const poolPage=createPager("pool-pages",renderAllNodes);
+
 function renderNodes() {
   const search=$("node-search").value.trim().toLowerCase(), country=countryValue($("preferred-country").value), type=$("routing-ip-type").value, status=$("node-status").value;
-  const preferred=country;
+  const label=countryLabel(country);
   const filtered=nodes.filter(node=>{
     const text=`${node.country_label||""} ${node.ip||""} ${node.remote_host||""} ${node.owner||""}`.toLowerCase();
-    const countryMatch=!country || node.country===country || (node.country_label||node.country)===countryLabel(country);
+    const countryMatch=!country || node.country===country || (node.country_label||node.country)===label;
     const typeMatch=type==="all" || (type==="residential" ? ["residential","mobile"].includes(node.ip_type) : node.ip_type===type);
     return (!search||text.includes(search)) && countryMatch && typeMatch && (status==="all"||nodeStatusValue(node.probe_status)===status);
   }).sort((a,b)=>{
-    const ap=preferred&&(a.country===preferred||(a.country_label||a.country)===countryLabel(preferred))?0:1,bp=preferred&&(b.country===preferred||(b.country_label||b.country)===countryLabel(preferred))?0:1;
-    return ap-bp || (a.probe_status==="available"?0:1)-(b.probe_status==="available"?0:1) || (Number(a.latency_ms)||999999)-(Number(b.latency_ms)||999999);
+    return (a.probe_status==="available"?0:1)-(b.probe_status==="available"?0:1) || (Number(a.latency_ms)||999999)-(Number(b.latency_ms)||999999);
   });
   const typeLabel=type==="all"?"全部 IP 类型":type==="residential"?"住宅 / 移动":ipTypeText(type);
   $("node-filter-summary").textContent=`${country?countryLabel(country):"全部地区"} · ${typeLabel} · ${filtered.length} 个节点`;
-  $("node-body").innerHTML=filtered.length?filtered.map(node=>`<tr>
+  const rows=proxyPage(filtered,[currentSlot,search,country,type,status]);
+  $("node-body").innerHTML=rows.length?rows.map(node=>`<tr>
     <td><strong>${esc(node.country_label||node.country||"–")}</strong><div class="muted">${esc(node.location||node.country_short||"")}</div></td>
     <td class="mono">${esc(node.ip||node.remote_host)}:${esc(node.remote_port||"")}</td>
     <td>${esc(ipTypeText(node.ip_type))}</td>
@@ -366,16 +403,17 @@ function renderNodes() {
   document.querySelectorAll("[data-connect]").forEach(btn=>btn.onclick=()=>connectNode(btn));
   document.querySelectorAll("[data-test]").forEach(btn=>btn.onclick=()=>testNode(btn.dataset.test));
 }
-async function loadNodes() {
-  const slot=currentSlot;
-  const data=await api(`nodes?slot=${slot}`);
-  if(currentScreen!=="proxy" || slot!==currentSlot)return;
-  nodes=data.nodes;
-  const preferred=$("preferred-country");
-  setCountryOptions(preferred,"","自动选择",dashboard.countries,preferred.value,true);
-  renderNodes();
-}
 function renderNodeSource() {
+  const policy=poolSettings(dashboard);
+  const global=policy.node_pool_mode==="global";
+  const capacity=dashboard.node_cache_size??dashboard.countries.length*policy.region_node_limit;
+  const available=dashboard.available_node_count??nodes.filter(node=>node.probe_status==="available").length;
+  $("all-node-mode").textContent=global?"缓存节点 · 按总数":"缓存节点 · 按地区";
+  $("all-node-total").textContent=global?String(nodes.length):`${nodes.length} / ${capacity}`;
+  $("all-node-total").title=global?"缓存总数，含受保护的不可用节点":`实际缓存 / 各地区总容量，每地区 ${policy.region_node_limit} 个`;
+  $("all-node-available-label").textContent=global?"当前可用 / 目标":"当前可用";
+  $("all-node-available").textContent=global?`${available} / ${policy.global_node_limit}`:available;
+  $("all-node-active").textContent=`${dashboard.slots.filter(slot=>slot.active_node_id).length} / 5`;
   $("node-source-message").textContent=dashboard.maintenance_running
     ? "正在更新或检测节点，请稍候…"
     : `${dashboard.last_check_message||"等待下一次更新"} · 最近拉取 ${fetchTime(dashboard.last_fetch_at)}`;
@@ -383,20 +421,16 @@ function renderNodeSource() {
 function renderAllNodes() {
   const search=$("all-node-search").value.trim().toLowerCase();
   const country=$("all-node-country").value, type=$("all-node-type").value, status=$("all-node-status").value;
+  const label=countryLabel(country);
   const filtered=nodes.filter(node=>{
     const text=`${node.id||""} ${node.country_label||node.country||""} ${node.ip||""} ${node.remote_host||""} ${node.owner||""} ${node.as_name||""}`.toLowerCase();
     const typeMatch=type==="all" || (type==="residential" ? ["residential","mobile"].includes(node.ip_type) : node.ip_type===type);
-    const countryMatch=country==="all" || node.country===country || (node.country_label||node.country)===countryLabel(country);
+    const countryMatch=country==="all" || node.country===country || (node.country_label||node.country)===label;
     return (!search||text.includes(search)) && countryMatch && typeMatch && (status==="all"||nodeStatusValue(node.probe_status)===status);
   }).sort((a,b)=>(a.probe_status==="available"?0:1)-(b.probe_status==="available"?0:1)||(Number(a.latency_ms)||999999)-(Number(b.latency_ms)||999999)||(Number(b.score)||0)-(Number(a.score)||0));
-  const available=nodes.filter(node=>node.probe_status==="available").length;
-  const countries=new Set(nodes.map(node=>nodeCountryValue(node)).filter(Boolean)).size;
-  const active=dashboard.slots.filter(slot=>slot.active_node_id).length;
-  $("all-node-total").textContent=`${nodes.length} / ${dashboard?.node_cache_size||0}`; $("all-node-available").textContent=available; $("all-node-countries").textContent=countries; $("all-node-active").textContent=`${active} / 5`;
-  renderRegionOverview();
-  $("all-node-result-count").textContent=`显示 ${filtered.length} / ${nodes.length} 个节点`;
-  renderNodeSource();
-  $("all-node-body").innerHTML=filtered.length?filtered.map(node=>`<tr>
+  $("all-node-result-count").textContent=`筛选结果 ${filtered.length} / ${nodes.length} 个节点`;
+  const rows=poolPage(filtered,[search,country,type,status]);
+  $("all-node-body").innerHTML=rows.length?rows.map(node=>`<tr>
     <td><strong>${esc(node.country_label||node.country||"–")}</strong><div class="muted">${esc(node.location||node.country_short||"")}</div></td>
     <td class="mono">${esc(node.ip||node.remote_host)}:${esc(node.remote_port||"")}<div class="muted node-id">${esc(node.id)}</div></td>
     <td>${esc(ipTypeText(node.ip_type))}</td>
@@ -433,55 +467,89 @@ function renderRegionOverview() {
     regions.set(value,region);
   });
   const items=[...regions.values()].sort((a,b)=>b.total-a.total||a.label.localeCompare(b.label,"zh-CN"));
+  $("all-node-countries").textContent=items.length;
   $("region-overview-summary").textContent=`${items.length} 个地区 · ${nodes.length} 个节点`;
   $("region-overview-grid").innerHTML=items.length?items.map(region=>`<div class="region-card">
     <strong>${esc(region.label)} · ${region.total}</strong>
     <span>可用 ${region.available}　不可用 ${region.unavailable}${region.pending?`　待检测或检测中 ${region.pending}`:""}</span>
   </div>`).join(""):'<div class="muted">节点池中暂无地区数据</div>';
 }
-async function loadAllNodes() {
-  const data=await api("nodes?slot=1");
-  if(currentScreen!=="nodes")return;
-  nodes=data.nodes;
-  const select=$("all-node-country"), selected=select.value||"all";
-  setCountryOptions(select,"all","全部地区",dashboard.countries,selected,true);
-  renderAllNodes();
+function loadAllNodes() { return loadNodeList("nodes",1); }
+function loadNodes() { return loadNodeList("proxy",currentSlot); }
+async function loadNodeList(screen,slot) {
+  if(currentScreen!==screen)return;
+  const epoch=++nodeEpoch;
+  const validator={...nodeValidator};
+  let data;
+  try { data=await api(`nodes?slot=${slot}`,{},validator); }
+  catch(error) {
+    if(epoch===nodeEpoch)throw error;
+    return;
+  }
+  if(epoch!==nodeEpoch || currentScreen!==screen || (screen==="proxy" && slot!==currentSlot))return;
+  if(data) {
+    nodes=data.nodes;
+    nodeValidator=validator;
+  }
+  if(screen==="nodes") {
+    renderNodeSource();
+    if(!data)return;
+    const select=$("all-node-country");
+    setCountryOptions(select,"all","全部地区",dashboard.countries,select.value||"all",true);
+    renderRegionOverview();
+    renderAllNodes();
+  } else {
+    const preferred=$("preferred-country");
+    setCountryOptions(preferred,"","自动选择",dashboard.countries,preferred.value,true);
+    renderNodes();
+  }
 }
 async function loadDashboard(quiet=false, options={}) {
   const status=$("sync-status");
-  const epoch=trafficEpoch;
+  const epoch=trafficEpoch, request=++dashboardEpoch, serial=++trafficSerial;
+  dashboardRequests++;
   try {
     const data=await api("dashboard");
-    if(epoch!==trafficEpoch)return;
+    if(epoch!==trafficEpoch || request!==dashboardEpoch)return;
     const wasRunning=dashboard?.maintenance_running;
     dashboard=data;
     status.className="sync ready";
     status.textContent="更新于 "+new Date().toLocaleTimeString("zh-CN",{hour12:false});
     renderNavigation();
-    renderSystem();
+    if(currentScreen==="system") {
+      renderSystem(serial>lastTrafficApplied);
+      lastTrafficApplied=Math.max(lastTrafficApplied,serial);
+    }
     if(currentScreen==="nodes" && options.heartbeat) {
-      renderNodeSource();
-      if(wasRunning || data.maintenance_running) {
+      const reportedCount=data.node_cache_count??data.node_count;
+      if(wasRunning || data.maintenance_running || options.maintenance || (reportedCount!=null && reportedCount!==nodes.length)) {
         await loadAllNodes();
-      }
+      } else renderNodeSource();
     }
     if(currentScreen==="proxy")options.heartbeat?updateProxyReadonly():fillProxyForm();
     if(currentScreen==="settings")fillSettings();
+    if(request===dashboardEpoch)return data;
   } catch(error) {
+    if(request!==dashboardEpoch || epoch!==trafficEpoch)return;
     status.className="sync failed";
     status.textContent="更新失败";
     if(!dashboard)$("proxy-grid").querySelector(".empty").textContent="无法加载代理状态，请刷新重试";
     if(!quiet)showToast(error.message,true);
-  }
+  } finally { dashboardRequests--; }
 }
 
 async function loadTraffic(quiet=true) {
-  if(currentScreen!=="system" || $("reset-traffic").disabled)return;
-  const epoch=trafficEpoch;
+  if(trafficPending || currentScreen!=="system" || $("reset-traffic").disabled)return;
+  const epoch=trafficEpoch, serial=++trafficSerial;
+  trafficPending=true;
   try {
     const data=await api("traffic");
-    if(epoch===trafficEpoch)updateTrafficDisplay(data);
+    if(epoch===trafficEpoch && serial>lastTrafficApplied) {
+      lastTrafficApplied=serial;
+      updateTrafficDisplay(data);
+    }
   } catch(error) { if(!quiet)showToast(error.message,true); }
+  finally { trafficPending=false; }
 }
 
 async function resetTraffic() {
@@ -525,6 +593,13 @@ function showScreen(screen, slot=currentSlot) {
       if($(id).type==="text")toggleSecretInput(id);
     }
   }
+  if(changed) {
+    nodeEpoch++;
+    nodeValidator=null;
+    logEpoch++;
+    logLoading=false;
+    clearTimeout(logSearchTimer);
+  }
   currentScreen=screen;
   currentSlot=slot;
   const titles={system:"系统概览",nodes:"节点池",proxy:`代理 ${slot} 配置`,logs:"运行日志",settings:"系统设置"};
@@ -538,12 +613,13 @@ function showScreen(screen, slot=currentSlot) {
   window.scrollTo(0,0);
   $("page-title").focus({preventScroll:true});
   const onError=e=>showToast(e.message,true);
-  if(screen==="system")loadTraffic();
+  if(screen==="system") { renderSystem(); loadTraffic(); }
   if(screen==="logs")loadLogs().catch(onError);
   if(screen==="nodes")loadAllNodes().catch(onError);
   if(screen==="proxy") {
     if(changed) {
       $("node-body").innerHTML='<tr><td class="empty" colspan="8">正在加载节点…</td></tr>';
+      $("proxy-pages").hidden=true;
       $("node-filter-summary").textContent="";
     }
     fillProxyForm();
@@ -606,8 +682,10 @@ async function testNode(nodeId) {
     if(epoch===singleNodeTestEpoch)showToast(e.message,true);
   }
 }
-async function runNodeMaintenance(button, path, successMessage, busyMessage, cancelOnUpdateEpoch=null) {
+async function runNodeMaintenance(button, path, successMessage, busyMessage) {
   const label=button.querySelector("span"), original=label.textContent;
+  const epoch=nodeUpdateEpoch;
+  maintenancePolls++;
   button.disabled=true;
   label.textContent=busyMessage;
   try {
@@ -616,27 +694,82 @@ async function runNodeMaintenance(button, path, successMessage, busyMessage, can
     await sleep(2000);
     let finished=false;
     for(let attempt=0;attempt<1800;attempt++) {
-      if(cancelOnUpdateEpoch!==null && cancelOnUpdateEpoch!==nodeUpdateEpoch) { showToast("连接测试已被更新节点取消"); return; }
-      await loadDashboard(true,{heartbeat:true});
-      if(!dashboard.maintenance_running) { finished=true; break; }
+      if(epoch!==nodeUpdateEpoch)return;
+      const latest=await loadDashboard(true,{heartbeat:true,maintenance:true});
+      if(epoch!==nodeUpdateEpoch)return;
+      if(latest && !latest.maintenance_running) {
+        if(latest.maintenance_error)throw new Error(latest.maintenance_error);
+        finished=true;
+        break;
+      }
       await sleep(3000);
     }
     if(!finished) throw new Error("节点检测仍在后台运行，请稍后查看进度");
-    if(currentScreen==="nodes")await loadAllNodes(); else if(currentScreen==="proxy")await loadNodes();
+    if(currentScreen==="proxy")await loadNodes();
     showToast(successMessage);
   } catch(error) { showToast(error.message,true); }
-  finally { button.disabled=false; label.textContent=original; }
+  finally { maintenancePolls--; button.disabled=false; label.textContent=original; }
 }
 function updateNodeRepository(button) { nodeUpdateEpoch+=1; return runNodeMaintenance(button,"nodes/refresh","节点缓存池已更新并完成检测","正在更新…"); }
-function testCachedNodes(button) { return runNodeMaintenance(button,"nodes/test-cache","缓存池连接测试完成","正在测试…",nodeUpdateEpoch); }
+function testCachedNodes(button) { return runNodeMaintenance(button,"nodes/test-cache","缓存池连接测试完成","正在测试…"); }
+function poolSettings(config) {
+  return {
+    node_pool_mode:config?.node_pool_mode==="global"?"global":"region",
+    region_node_limit:Number(config?.region_node_limit)||10,
+    global_node_limit:Number(config?.global_node_limit)||200
+  };
+}
+function selectedPoolMode() { return $("pool-mode-global").checked?"global":"region"; }
+function updatePoolFields() {
+  for(const mode of ["region","global"]) {
+    const input=$(mode+"-node-limit");
+    input.disabled=selectedPoolMode()!==mode;
+    input.closest(".field").hidden=input.disabled;
+  }
+}
+function poolFormValues() {
+  const values=poolSettings(dashboard);
+  values.node_pool_mode=selectedPoolMode();
+  for(const mode of ["region","global"]) {
+    const input=$(mode+"-node-limit"), value=input.valueAsNumber;
+    // A disabled field may still contain an unfinished draft. Keep its saved value.
+    if(Number.isInteger(value) && value>=Number(input.min) && value<=Number(input.max)) {
+      values[mode+"_node_limit"]=value;
+    } else if(!input.disabled) {
+      throw new Error(`请输入 ${input.min} 至 ${input.max} 之间的整数`);
+    }
+  }
+  return values;
+}
+function renderPoolSettings(config,fill) {
+  const saved=poolSettings(config);
+  if(fill) {
+    $("pool-mode-"+saved.node_pool_mode).checked=true;
+    $("region-node-limit").value=saved.region_node_limit;
+    $("global-node-limit").value=saved.global_node_limit;
+    updatePoolFields();
+  }
+  $("pool-unsaved").hidden=selectedPoolMode()===saved.node_pool_mode &&
+    $("region-node-limit").valueAsNumber===saved.region_node_limit &&
+    $("global-node-limit").valueAsNumber===saved.global_node_limit;
+  const count=config?.node_cache_count??config?.node_count??0;
+  const global=saved.node_pool_mode==="global";
+  const mode=global?"当前按总数保留":"当前按地区保留";
+  const detail=global
+    ? `可用 ${config?.available_node_count??"–"} 个，目标 ${saved.global_node_limit} 个`
+    : `每地区 ${saved.region_node_limit} 个`;
+  const status=`${mode} · 已缓存 ${count} 个`;
+  if($("pool-saved-mode").textContent!==status)$("pool-saved-mode").textContent=status;
+  if($("pool-saved-count").textContent!==detail)$("pool-saved-count").textContent=detail;
+}
 function fillSettings() {
   if(!dashboard)return;
-  $("node-cache-status").textContent=`当前占用 ${dashboard.node_cache_count||0}；每地区最多 ${dashboard.region_node_limit||10}`;
-  if(settingsDirty || isSettingsFormActive())return;
+  const fill=!settingsDirty && !isSettingsFormActive();
+  renderPoolSettings(dashboard,fill);
+  if(!fill)return;
   $("admin-username").value=dashboard.username||"";
   $("secret-path").value=dashboard.secret_path||"";
   $("proxy-username").value=dashboard.proxy_username||"";
-  $("region-node-limit").value=dashboard.region_node_limit||10;
   $("node-test-workers").value=dashboard.node_test_workers??8;
   $("max-scan-rows").value=dashboard.max_scan_rows??300;
   $("node-auto-retest-seconds").value=dashboard.node_auto_retest_seconds_per_node??10;
@@ -644,7 +777,9 @@ function fillSettings() {
   settingsSavedSecretPath=dashboard.secret_path||settingsSavedSecretPath;
 }
 async function loadSettingsSecrets(force=false) {
+  const request=++settingsRequest, edit=settingsEdit;
   const data=await api("settings");
+  if(request!==settingsRequest || currentScreen!=="settings")return;
   settingsSavedUsername=data.username||"";
   settingsSavedSecretPath=data.secret_path||"";
   if(dashboard) {
@@ -652,14 +787,16 @@ async function loadSettingsSecrets(force=false) {
     dashboard.secret_path=data.secret_path||"";
     dashboard.proxy_username=data.proxy_username||"";
     dashboard.node_cache_size=data.node_cache_size||0;
-    dashboard.region_node_limit=data.region_node_limit||10;
-    dashboard.node_cache_count=data.node_cache_count||0;
+    Object.assign(dashboard,poolSettings(data));
+    dashboard.node_cache_count=data.node_cache_count??dashboard.node_count??0;
+    dashboard.available_node_count=data.available_node_count??dashboard.available_node_count;
     dashboard.node_test_workers=data.node_test_workers??8;
     dashboard.max_scan_rows=data.max_scan_rows??300;
     dashboard.node_auto_retest_seconds_per_node=data.node_auto_retest_seconds_per_node??10;
   }
-  $("node-cache-status").textContent=`当前占用 ${data.node_cache_count||0}；每地区最多 ${data.region_node_limit||10}`;
-  if(!force && (settingsDirty || isSettingsFormActive()))return;
+  const fill=edit===settingsEdit && (force || (!settingsDirty && !isSettingsFormActive()));
+  renderPoolSettings(dashboard,fill);
+  if(!fill)return;
   $("current-admin-password").value="";
   $("admin-password").value="";
   $("admin-password-confirm").value="";
@@ -667,7 +804,6 @@ async function loadSettingsSecrets(force=false) {
   $("secret-path").value=data.secret_path||"";
   $("proxy-username").value=data.proxy_username||"";
   $("proxy-password").value=data.proxy_password||"";
-  $("region-node-limit").value=data.region_node_limit||10;
   $("node-test-workers").value=data.node_test_workers??8;
   $("max-scan-rows").value=data.max_scan_rows??300;
   $("node-auto-retest-seconds").value=data.node_auto_retest_seconds_per_node??10;
@@ -697,6 +833,10 @@ async function copyInputValue(id) {
 }
 async function saveSettings() {
   try {
+    const edit=settingsEdit, policy=poolFormValues(), previous=poolSettings(dashboard);
+    const policyChanged=policy.node_pool_mode!==previous.node_pool_mode ||
+      (policy.node_pool_mode==="global" ? policy.global_node_limit!==previous.global_node_limit :
+        policy.region_node_limit!==previous.region_node_limit);
     const newPassword=$("admin-password").value;
     const newPasswordConfirm=$("admin-password-confirm").value;
     const savedUsername=settingsSavedUsername || dashboard?.username || $("admin-username").value.trim();
@@ -707,6 +847,7 @@ async function saveSettings() {
     }
     const adminChanged=($("admin-username").value.trim() !== savedUsername) || !!newPassword || ($("secret-path").value.trim() !== savedSecretPath);
     if(adminChanged && !$("current-admin-password").value) throw new Error("修改用户信息前，请输入原密码");
+    settingsRequest++;
     const data=await api("settings",{
       method:"POST",
       body:JSON.stringify({
@@ -718,7 +859,7 @@ async function saveSettings() {
         secret_path:$("secret-path").value,
         proxy_username:$("proxy-username").value,
         proxy_password:$("proxy-password").value,
-        region_node_limit:Number($("region-node-limit").value),
+        ...policy,
         node_test_workers:Number($("node-test-workers").value),
         max_scan_rows:Number($("max-scan-rows").value),
         node_auto_retest_seconds_per_node:Number($("node-auto-retest-seconds").value)
@@ -727,16 +868,18 @@ async function saveSettings() {
     if(data.reauth_required){
       location.href=`/${data.secret_path}/`;
     }else{
-      showToast("设置已保存，检测参数将在下一批任务或调度周期生效");
-      settingsDirty=false;
+      settingsDirty=edit!==settingsEdit;
+      showToast(settingsDirty?"已保存提交时的设置，后续修改尚未保存":policyChanged?
+        "设置已保存，后台将调整现有缓存。如需补充节点，请点击“更新节点”。":
+        "设置已保存，检测参数将在下一批任务或调度周期生效");
       await loadDashboard();
-      await loadSettingsSecrets();
+      if(currentScreen==="settings")await loadSettingsSecrets(!settingsDirty);
     }
   } catch(e){showToast(e.message,true);}
 }
 
 function logLevelText(level) { return ({INFO:"信息",WARNING:"警告",ERROR:"错误"})[level]||level||"信息"; }
-let logEpoch=0, logLoading=false;
+let logEpoch=0, logLoading=false, logValidator=null;
 async function loadLogs(quiet=false) {
   if(quiet && logLoading)return;
   const epoch=++logEpoch;
@@ -745,8 +888,12 @@ async function loadLogs(quiet=false) {
   const level=$("log-level").value, search=$("log-search").value.trim();
   if(level)params.set("level",level); if(search)params.set("search",search);
   try {
-    const data=await api(`logs?${params}`), entries=data.logs||[];
-    if(epoch!==logEpoch)return;
+    const path=`logs?${params}`;
+    const validator={path,etag:logValidator?.path===path?logValidator.etag:""};
+    const data=await api(path,{},validator);
+    if(epoch!==logEpoch || !data)return;
+    logValidator=validator;
+    const entries=data.logs||[];
     const list=$("log-list");
     const follow=!quiet || list.scrollHeight-list.clientHeight-list.scrollTop<24;
     const previousTop=list.scrollTop;
@@ -1044,6 +1191,7 @@ window.addEventListener("resize",()=>closeAllSelects());
 document.querySelectorAll("[data-screen]").forEach(button=>button.onclick=()=>showScreen(button.dataset.screen));
 $("reload").onclick=async()=>{
   const reloadSettings=currentScreen==="settings" && settingsDirty;
+  const edit=settingsEdit;
   if(reloadSettings && !window.confirm("重新载入已保存的设置？未保存的修改会丢失。"))return;
   const button=$("reload");
   button.disabled=true;
@@ -1052,7 +1200,7 @@ $("reload").onclick=async()=>{
     if(currentScreen==="nodes")await loadAllNodes();
     if(currentScreen==="proxy")await loadNodes();
     if(currentScreen==="logs")await loadLogs();
-    if(currentScreen==="settings")await loadSettingsSecrets(reloadSettings);
+    if(currentScreen==="settings")await loadSettingsSecrets(reloadSettings && edit===settingsEdit);
   } catch(e) { showToast(e.message,true); }
   finally { button.disabled=false; }
 };
@@ -1068,7 +1216,17 @@ $("all-columns").onchange=event=>{
 };
 $("save-slot").onclick=saveSlot; $("node-search").oninput=renderNodes; $("node-status").onchange=renderNodes;
 $("all-node-search").oninput=renderAllNodes; $("all-node-country").onchange=renderAllNodes; $("all-node-type").onchange=renderAllNodes; $("all-node-status").onchange=renderAllNodes;
-settingsInputIds().forEach(id=>$(id).addEventListener("input",()=>{settingsDirty=true;}));
+settingsInputIds().forEach(id=>{
+  const input=$(id);
+  input.addEventListener(input.type==="radio"?"change":"input",()=>{
+    settingsDirty=true;
+    settingsEdit++;
+    if(input.name==="node-pool-mode")updatePoolFields();
+    if(input.name==="node-pool-mode" || id==="region-node-limit" || id==="global-node-limit") {
+      renderPoolSettings(dashboard,false);
+    }
+  });
+});
 document.querySelectorAll("[data-toggle-secret]").forEach(button=>button.onclick=()=>toggleSecretInput(button.dataset.toggleSecret));
 document.querySelectorAll("[data-copy-secret]").forEach(button=>button.onclick=()=>copyInputValue(button.dataset.copySecret));
 ["preferred-country","routing-ip-type","slot-enabled"].forEach(id=>{
@@ -1129,8 +1287,10 @@ document.querySelectorAll("svg.icon").forEach(item=>item.setAttribute("aria-hidd
 renderWave();
 enhanceAllSelects();
 initializeResizableTables();
-loadDashboard().then(()=>loadTraffic());
-setInterval(()=>loadDashboard(true,{heartbeat:true}),5000);
+loadDashboard();
+setInterval(()=>{
+  if(!maintenancePolls && !dashboardRequests)loadDashboard(true,{heartbeat:true});
+},5000);
 setInterval(()=>loadTraffic(),2000);
 setInterval(()=>{
   if(currentScreen==="logs" && $("log-auto-refresh").checked)loadLogs(true);

@@ -21,7 +21,7 @@ from .config import (
 )
 from .openvpn_runtime import run_openvpn_until_ready, stop_process
 from .policy_routing import cleanup_policy_routing, setup_policy_routing
-from .storage import read_json, read_nodes, write_json
+from .storage import checkpoint_node_results, read_json, read_nodes, write_json
 
 APP: ModuleType
 
@@ -57,12 +57,17 @@ def unregister_node_test_process(process: subprocess.Popen[str] | None) -> None:
         APP.active_node_test_processes.discard(process)
 
 
-def cancel_active_node_tests() -> bool:
+def _cancel_batch() -> bool:
     with APP.node_test_state_lock:
         if not APP.node_test_batch_active or APP.node_test_cancel_event is None:
             return False
         APP.node_test_cancel_event.set()
         pending = APP.node_test_pending_queue
+        # Snapshot before releasing the batch lock. A new batch must never
+        # inherit a late cancellation from its predecessor.
+        with APP.node_test_process_lock:
+            processes = list(APP.active_node_test_processes)
+    _terminate_processes(processes)
     if pending is not None:
         while True:
             try:
@@ -70,14 +75,12 @@ def cancel_active_node_tests() -> bool:
                 pending.task_done()
             except queue.Empty:
                 break
-    with APP.node_test_process_lock:
-        processes = list(APP.active_node_test_processes)
-    for process in processes:
-        try:
-            if process.poll() is None:
-                process.terminate()
-        except OSError:
-            pass
+    return True
+
+
+def cancel_active_node_tests() -> bool:
+    if not _cancel_batch():
+        return False
     APP.set_state(last_check_message="已取消当前节点测试，正在等待更新节点")
     return True
 
@@ -121,6 +124,7 @@ active_test_indexes = set()
 test_indexes_lock = threading.Lock()
 batch_probe_status_lock = threading.Lock()
 batch_probe_status: dict[str, str] = {}
+_batch_probe_revision = 0
 single_node_test_lock = threading.Lock()
 single_node_test_generation = 0
 single_node_test_cancel_event: threading.Event | None = None
@@ -144,14 +148,25 @@ def batch_probe_statuses() -> dict[str, str]:
         return dict(batch_probe_status)
 
 
-def set_batch_probe_status(node_id: str, status: str) -> None:
+def batch_probe_revision() -> int:
     with batch_probe_status_lock:
-        batch_probe_status[node_id] = status
+        return _batch_probe_revision
+
+
+def set_batch_probe_status(node_id: str, status: str) -> None:
+    global _batch_probe_revision
+    with batch_probe_status_lock:
+        if batch_probe_status.get(node_id) != status:
+            batch_probe_status[node_id] = status
+            _batch_probe_revision += 1
 
 
 def clear_batch_probe_statuses() -> None:
+    global _batch_probe_revision
     with batch_probe_status_lock:
-        batch_probe_status.clear()
+        if batch_probe_status:
+            batch_probe_status.clear()
+            _batch_probe_revision += 1
 
 def test_config_path(node_id: str) -> Path:
     safe_id = safe_name(node_id)
@@ -219,6 +234,9 @@ LATENCY_TEST_URL = "https://www.google.com/generate_204"
 LATENCY_SOURCE = "google_generate_204"
 LATENCY_HTTP_TIMEOUT_SECONDS = 5
 LATENCY_DOH_RESOLVERS = proxy_server.DOH_RESOLVERS
+LATENCY_DNS_BUDGET_SECONDS = 6.0
+LATENCY_DNS_RETRY_SECONDS = 3.0
+_latency_dns_lock = threading.Lock()
 latency_dns_cache: dict[str, Any] = {"ips": [], "expires_at": 0.0}
 
 
@@ -249,31 +267,46 @@ def _parse_latency_curl_result(result: subprocess.CompletedProcess[str]) -> tupl
     return True, elapsed_ms, f"通过 VPN 请求 Google 204 成功，真实延时 {elapsed_ms} ms"
 
 
-def resolve_latency_test_ips() -> list[str]:
-    now = time.time()
-    with APP.lock:
-        cached = list(latency_dns_cache.get("ips") or [])
-        if cached and float(latency_dns_cache.get("expires_at") or 0) > now:
-            return cached
-    last_error = ""
-    for endpoint, bootstrap_ip in LATENCY_DOH_RESOLVERS:
-        try:
-            resolved_ip = proxy_server.doh_query_over_interface(
-                "www.google.com",
-                1,
-                endpoint,
-                bootstrap_ip,
-                8.0,
-                None,
-            )
+def resolve_latency_test_ips(cancel_event: threading.Event | None = None) -> list[str]:
+    # The target is identical for all tests. Share the lookup without holding
+    # APP.lock, including a short negative cache when all resolvers fail.
+    deadline = time.monotonic() + LATENCY_DNS_BUDGET_SECONDS
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise NodeTestCancelled("节点测试已取消")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("等待 Google 测试地址解析超过预算")
+        if _latency_dns_lock.acquire(timeout=min(remaining, 0.2) if cancel_event else remaining):
+            break
+    try:
+        if latency_dns_cache["expires_at"] > time.monotonic():
+            if latency_dns_cache["ips"]:
+                return list(latency_dns_cache["ips"])
+            raise RuntimeError(latency_dns_cache["error"])
+        last_error = ""
+        for index, (endpoint, bootstrap_ip) in enumerate(LATENCY_DOH_RESOLVERS):
+            if cancel_event is not None and cancel_event.is_set():
+                raise NodeTestCancelled("节点测试已取消")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                resolved_ip = proxy_server.doh_query_over_interface(
+                    "www.google.com", 1, endpoint, bootstrap_ip,
+                    remaining / (len(LATENCY_DOH_RESOLVERS) - index), None,
+                )
+            except Exception as exc:
+                last_error = str(exc)
+                continue
             if resolved_ip:
-                with APP.lock:
-                    latency_dns_cache["ips"] = [resolved_ip]
-                    latency_dns_cache["expires_at"] = now + 10 * 60
+                latency_dns_cache.update(ips=[resolved_ip], expires_at=time.monotonic() + 600, error="")
                 return [resolved_ip]
-        except Exception as exc:
-            last_error = str(exc)
-    raise RuntimeError(f"无法通过可信 DoH 解析 Google 测试地址: {last_error or '无可用 A 记录'}")
+        error = f"无法通过可信 DoH 解析 Google 测试地址: {last_error or '无可用 A 记录'}"
+        latency_dns_cache.update(ips=[], expires_at=time.monotonic() + LATENCY_DNS_RETRY_SECONDS, error=error)
+        raise RuntimeError(error)
+    finally:
+        _latency_dns_lock.release()
 
 
 def _latency_http_timeout_args(timeout: int) -> tuple[str, str, int]:
@@ -282,11 +315,17 @@ def _latency_http_timeout_args(timeout: int) -> tuple[str, str, int]:
     return str(connect_timeout), str(max_time), max_time + 2
 
 
-def measure_tunnel_http_latency(interface: str, timeout: int = LATENCY_HTTP_TIMEOUT_SECONDS) -> tuple[bool, int, str]:
+def measure_tunnel_http_latency(
+    interface: str,
+    timeout: int = LATENCY_HTTP_TIMEOUT_SECONDS,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, int, str]:
     try:
-        target_ip = resolve_latency_test_ips()[0]
+        target_ip = resolve_latency_test_ips(cancel_event)[0]
     except Exception as exc:
         return False, 0, str(exc)
+    if cancel_event is not None and cancel_event.is_set():
+        return False, 0, "节点测试已取消"
     connect_timeout, max_time, process_timeout = _latency_http_timeout_args(timeout)
     command = [
         "curl", "-4", "-sS", "-o", "/dev/null",
@@ -339,6 +378,16 @@ def validate_node_tunnel_latency(
     interface = f"tun{tun_index}"
     table = 1000 + tun_index
     process: subprocess.Popen[str] | None = None
+    registered_process: subprocess.Popen[str] | None = None
+
+    def remember_process(child: subprocess.Popen[str]) -> None:
+        # Failed startups stop their process internally and return None.
+        # Keep the original object for registration cleanup on every path.
+        nonlocal registered_process
+        registered_process = child
+        if on_process_start is not None:
+            on_process_start(child)
+
     try:
         ok, message, process = run_openvpn_until_ready(
             config_file,
@@ -348,7 +397,7 @@ def validate_node_tunnel_latency(
             dev=interface,
             log_live=False,
             cancel_event=cancel_event,
-            on_process_start=on_process_start,
+            on_process_start=remember_process,
         )
         if cancel_event is not None and cancel_event.is_set():
             return False, 0, "节点测试已取消"
@@ -357,17 +406,21 @@ def validate_node_tunnel_latency(
         setup_test_policy_routing(interface, table)
         if cancel_event is not None and cancel_event.is_set():
             return False, 0, "节点测试已取消"
-        return measure_tunnel_http_latency(interface)
+        return measure_tunnel_http_latency(interface, cancel_event=cancel_event)
     except subprocess.CalledProcessError as exc:
         error = (exc.stderr or exc.stdout or str(exc)).strip()
         return False, 0, f"测试隧道策略路由配置失败: {error}"
     except Exception as exc:
         return False, 0, f"测试隧道异常: {exc}"
     finally:
-        cleanup_test_policy_routing(interface, table)
-        stop_process(process)
-        if on_process_end is not None:
-            on_process_end(process)
+        try:
+            cleanup_test_policy_routing(interface, table)
+        finally:
+            try:
+                stop_process(process)
+            finally:
+                if on_process_end is not None and registered_process is not None:
+                    on_process_end(registered_process)
 
 
 def migrate_legacy_node_latencies() -> int:
@@ -405,17 +458,16 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
             p = parse_int(node.get("remote_port"))
 
         temp_path = test_config_path(node_id)
-        try:
-            CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-            temp_path.write_text(config_text, encoding="utf-8")
-        except Exception as e:
-            raise RuntimeError(f"Failed to write temp config file: {e}")
-
-        if cancel_event.is_set() or not single_node_test_is_current(generation, cancel_event):
-            raise NodeTestCancelled("本次单节点检测已被新的检测请求取代")
-
         idx = None
         try:
+            try:
+                CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+                temp_path.write_text(config_text, encoding="utf-8")
+            except OSError as exc:
+                raise RuntimeError(f"Failed to write temp config file: {exc}") from exc
+
+            if cancel_event.is_set() or not single_node_test_is_current(generation, cancel_event):
+                raise NodeTestCancelled("本次单节点检测已被新的检测请求取代")
             idx = get_free_test_index()
             ok, latency, message = validate_node_tunnel_latency(
                 str(temp_path),
@@ -428,9 +480,8 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
             if idx is not None:
                 release_test_index(idx)
             try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except Exception:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
                 pass
 
         if cancel_event.is_set() or not single_node_test_is_current(generation, cancel_event):
@@ -449,7 +500,7 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
             "quality": "",
         }
         if ok:
-            vpn_utils.enrich_ip_info([temp_node])
+            vpn_utils.enrich_ip_info([temp_node], cancel_event=cancel_event)
 
         if cancel_event.is_set() or not single_node_test_is_current(generation, cancel_event):
             raise NodeTestCancelled("本次单节点检测已被新的检测请求取代")
@@ -479,6 +530,7 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
     finally:
         finish_single_node_test(generation, cancel_event)
 
+
 def test_multiple_nodes(node_ids: list[str], worker_count: int | None = None) -> list[dict[str, Any]]:
     try:
         requested_workers = int(worker_count if worker_count is not None else NODE_TEST_WORKERS)
@@ -486,223 +538,223 @@ def test_multiple_nodes(node_ids: list[str], worker_count: int | None = None) ->
         requested_workers = NODE_TEST_WORKERS
     worker_count = max(MIN_NODE_TEST_WORKERS, min(MAX_NODE_TEST_WORKERS, requested_workers))
     selected_ids = {str(node_id) for node_id in node_ids if node_id}
-    with APP.lock:
-        nodes = read_nodes()
-        to_test = [n for n in nodes if str(n.get("id") or "") in selected_ids]
-        for n in nodes:
-            if str(n.get("id") or "") in selected_ids:
-                n["probe_status"] = NODE_STATUS_QUEUED
-                n["probe_message"] = f"已加入检测队列，等待 {worker_count} 线程工作器处理"
-        write_json(NODES_FILE, sort_all_nodes(nodes))
-
     pending: queue.Queue[dict[str, Any]] = queue.Queue()
-    for node in to_test:
-        pending.put(node)
     cancel_event = threading.Event()
+    # Reserve the batch before mutating nodes. A rejected concurrent caller
+    # must not reset the running batch's completed nodes to queued.
     with APP.node_test_state_lock:
         if APP.node_test_batch_active:
             raise RuntimeError("节点测试队列已经在运行")
         APP.node_test_batch_active = True
         APP.node_test_cancel_event = cancel_event
         APP.node_test_pending_queue = pending
-    clear_batch_probe_statuses()
-    for node_id in selected_ids:
-        set_batch_probe_status(node_id, NODE_STATUS_QUEUED)
 
-    def test_one(n_info: dict[str, Any]) -> dict[str, Any] | None:
-        if cancel_event.is_set():
-            return None
-        node_id = n_info["id"]
-        config_text = n_info.get("config_text") or ""
-        h = str(n_info.get("remote_host") or n_info.get("ip"))
-        p = parse_int(n_info.get("remote_port"))
-
-        temp_path = test_config_path(node_id)
-        try:
-            CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-            temp_path.write_text(config_text, encoding="utf-8")
-        except Exception as e:
-            return {
-                "id": node_id,
-                "latency_ms": 0,
-                "probe_status": NODE_STATUS_UNAVAILABLE,
-                "probe_message": f"Failed to write configuration: {e}",
-                "probed_at": time.time(),
-                "owner": "",
-                "asn": "",
-                "as_name": "",
-                "location": "",
-                "ip_type": "",
-                "quality": "",
-            }
-
-        tun_idx = None
-        try:
-            tun_idx = get_free_test_index()
-            ok, latency, message = validate_node_tunnel_latency(
-                str(temp_path),
-                tun_idx,
-                cancel_event,
-                on_process_start=register_node_test_process,
-                on_process_end=unregister_node_test_process,
-            )
-        finally:
-            if tun_idx is not None:
-                release_test_index(tun_idx)
-            try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except Exception:
-                pass
-        if cancel_event.is_set():
-            return None
-        temp_node = {
-            "id": node_id,
-            "ip": n_info.get("ip") or h,
-            "remote_host": h,
-            "remote_port": p,
-            "latency_ms": latency,
-            "latency_source": LATENCY_SOURCE,
-            "probe_status": NODE_STATUS_AVAILABLE if ok else NODE_STATUS_UNAVAILABLE,
-            "probe_message": message,
-            "probed_at": time.time(),
-            "owner": "",
-            "asn": "",
-            "as_name": "",
-            "location": "",
-            "ip_type": "",
-            "quality": "",
-        }
-        return temp_node
-
-    updated_nodes_map: dict[str, dict[str, Any]] = {}
-    result_lock = threading.Lock()
-    progress_lock = threading.Lock()
-    persist_lock = threading.Lock()
-    completed = 0
-    total = len(to_test)
-    last_state_update_at = 0.0
-    last_persisted_count = 0
-    last_persisted_at = time.monotonic()
-
-    def persist_results(force: bool = False, reset_pending: bool = False) -> None:
-        """Persist completed probes in batches instead of rewriting nodes.json per node."""
-        nonlocal last_persisted_at, last_persisted_count
-        if not persist_lock.acquire(blocking=force):
-            return
-        try:
-            with result_lock:
-                results = dict(updated_nodes_map)
-            result_count = len(results)
-            now = time.monotonic()
-            if (
-                not force
-                and result_count - last_persisted_count < NODE_TEST_PERSIST_BATCH_SIZE
-                and now - last_persisted_at < NODE_TEST_PERSIST_INTERVAL_SECONDS
-            ):
-                return
-            if not force and result_count == last_persisted_count and not reset_pending:
-                return
-
-            with APP.lock:
-                current_nodes = read_nodes()
-                for node in current_nodes:
-                    node_id = str(node.get("id") or "")
-                    result = results.get(node_id)
-                    if result:
-                        node.update(result)
-                    elif (
-                        reset_pending
-                        and node_id in selected_ids
-                        and node.get("probe_status")
-                        in (NODE_STATUS_QUEUED, NODE_STATUS_TESTING, NODE_STATUS_NOT_CHECKED)
-                    ):
-                        node["probe_status"] = NODE_STATUS_QUEUED
-                        node["probe_message"] = "检测被更新节点操作取消，等待重新入队"
-                write_json(NODES_FILE, sort_all_nodes(current_nodes))
-            last_persisted_count = result_count
-            last_persisted_at = now
-        finally:
-            persist_lock.release()
-
-    def worker() -> None:
-        nonlocal completed, last_state_update_at
-        while not cancel_event.is_set():
-            try:
-                node_info = pending.get_nowait()
-            except queue.Empty:
-                return
-            node_id = str(node_info.get("id") or "")
-            result: dict[str, Any] | None = None
-            set_batch_probe_status(node_id, NODE_STATUS_TESTING)
-            try:
-                result = test_one(node_info)
-            except Exception as exc:
-                if not cancel_event.is_set():
-                    result = {
-                        "id": node_id,
-                        "probe_status": NODE_STATUS_UNAVAILABLE,
-                        "probe_message": f"Test exception: {exc}",
-                        "latency_ms": 0,
-                        "latency_source": LATENCY_SOURCE,
-                        "probed_at": time.time(),
-                    }
-            finally:
-                pending.task_done()
-            if result is None or cancel_event.is_set():
-                continue
-            with result_lock:
-                updated_nodes_map[node_id] = result
-            set_batch_probe_status(node_id, str(result.get("probe_status") or NODE_STATUS_UNAVAILABLE))
-            progress_message = ""
-            with progress_lock:
-                completed += 1
-                now = time.monotonic()
-                if completed == total or now - last_state_update_at >= 1.0:
-                    last_state_update_at = now
-                    progress_message = (
-                        f"{worker_count} 线程并发检测节点：已完成 {completed}/{total}，"
-                        f"队列剩余 {pending.qsize()}"
-                    )
-            if progress_message:
-                APP.set_state(
-                    last_check_message=progress_message
-                )
-            persist_results()
-
-    threads = [
-        threading.Thread(target=worker, name=f"node-test-{index + 1}", daemon=True)
-        for index in range(min(worker_count, total))
-    ]
     try:
-        APP.set_state(last_check_message=f"已将 {total} 个节点加入队列，使用 {len(threads)} 个线程并发检测")
-        for thread in threads:
-            thread.start()
-        pending.join()
-        for thread in threads:
-            thread.join()
-
-        if not cancel_event.is_set():
-            successful_nodes = [
-                result for result in updated_nodes_map.values()
-                if result.get("probe_status") == NODE_STATUS_AVAILABLE
-            ]
-            if successful_nodes:
-                try:
-                    vpn_utils.enrich_ip_info(successful_nodes)
-                except Exception as exc:
-                    print(f"[test_multiple_nodes] 批量富化 IP 失败: {exc}", flush=True)
-            persist_results(force=True)
+        results = _run_batch(selected_ids, worker_count, pending, cancel_event)
     finally:
-        if cancel_event.is_set():
-            persist_results(force=True, reset_pending=True)
-            APP.set_state(last_check_message="当前测试队列已取消并清空")
         clear_batch_probe_statuses()
         with APP.node_test_state_lock:
             APP.node_test_batch_active = False
             APP.node_test_cancel_event = None
             APP.node_test_pending_queue = None
-
     if cancel_event.is_set():
         raise NodeTestCancelled("节点测试已被更新操作取消")
-    return list(updated_nodes_map.values())
+    return results
+
+
+def _probe_batch_node(n_info: dict[str, Any], cancel_event: threading.Event) -> dict[str, Any] | None:
+    if cancel_event.is_set():
+        return None
+    node_id = n_info["id"]
+    temp_path = test_config_path(node_id)
+    tun_idx = None
+    try:
+        temp_path.write_text(n_info.get("config_text") or "", encoding="utf-8")
+        if cancel_event.is_set():
+            return None
+        tun_idx = get_free_test_index()
+        ok, latency, message = validate_node_tunnel_latency(
+            str(temp_path),
+            tun_idx,
+            cancel_event,
+            on_process_start=register_node_test_process,
+            on_process_end=unregister_node_test_process,
+        )
+    finally:
+        if tun_idx is not None:
+            release_test_index(tun_idx)
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if cancel_event.is_set():
+        return None
+    host = str(n_info.get("remote_host") or n_info.get("ip"))
+    return {
+        "id": node_id,
+        "ip": n_info.get("ip") or host,
+        "remote_host": host,
+        "remote_port": parse_int(n_info.get("remote_port")),
+        "latency_ms": latency,
+        "latency_source": LATENCY_SOURCE,
+        "probe_status": NODE_STATUS_AVAILABLE if ok else NODE_STATUS_UNAVAILABLE,
+        "probe_message": message,
+        "probed_at": time.time(),
+        "owner": "",
+        "asn": "",
+        "as_name": "",
+        "location": "",
+        "ip_type": "",
+        "quality": "",
+    }
+
+
+def _run_batch(
+    selected_ids: set[str],
+    worker_count: int,
+    pending: queue.Queue[dict[str, Any]],
+    cancel_event: threading.Event,
+) -> list[dict[str, Any]]:
+    CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+    with APP.lock:
+        nodes = read_nodes()
+        to_test = [n for n in nodes if str(n.get("id") or "") in selected_ids]
+        if not to_test:
+            return []
+        for node in to_test:
+            node["probe_status"] = NODE_STATUS_QUEUED
+            node["probe_message"] = f"已加入检测队列，等待 {worker_count} 线程工作器处理"
+        write_json(NODES_FILE, sort_all_nodes(nodes))
+
+    for node in to_test:
+        if cancel_event.is_set():
+            break
+        set_batch_probe_status(str(node["id"]), NODE_STATUS_QUEUED)
+        pending.put(node)
+
+    results: dict[str, dict[str, Any]] = {}
+    dirty: dict[str, dict[str, Any]] = {}
+    errors: list[BaseException] = []
+    result_lock = threading.Lock()
+    persist_lock = threading.Lock()
+    total = len(to_test)
+    last_state_update_at = 0.0
+    last_persisted_at = time.monotonic()
+
+    def checkpoint() -> None:
+        nonlocal dirty, last_persisted_at
+        if not persist_lock.acquire(blocking=False):
+            return
+        try:
+            with result_lock:
+                if not dirty or len(results) == total or cancel_event.is_set():
+                    return
+                if (
+                    len(dirty) < NODE_TEST_PERSIST_BATCH_SIZE
+                    and time.monotonic() - last_persisted_at < NODE_TEST_PERSIST_INTERVAL_SECONDS
+                ):
+                    return
+                # Transfer just the delta. New workers can fill the next one
+                # while the current chunk is being written.
+                batch, dirty = dirty, {}
+            with APP.lock:
+                checkpoint_node_results(batch)
+            last_persisted_at = time.monotonic()
+        finally:
+            persist_lock.release()
+
+    def fail(exc: BaseException) -> None:
+        with result_lock:
+            if errors:
+                return
+            errors.append(exc)
+        _cancel_batch()
+
+    def worker() -> None:
+        nonlocal last_state_update_at
+        try:
+            while not cancel_event.is_set():
+                try:
+                    node = pending.get_nowait()
+                except queue.Empty:
+                    return
+                try:
+                    node_id = str(node["id"])
+                    set_batch_probe_status(node_id, NODE_STATUS_TESTING)
+                    result = _probe_batch_node(node, cancel_event)
+                    if result is None or cancel_event.is_set():
+                        return
+                    set_batch_probe_status(node_id, result["probe_status"])
+                    with result_lock:
+                        results[node_id] = dirty[node_id] = result
+                        completed = len(results)
+                        now = time.monotonic()
+                        report = completed == total or now - last_state_update_at >= 1.0
+                        if report:
+                            last_state_update_at = now
+                    if report:
+                        APP.set_state(last_check_message=(
+                            f"{worker_count} 线程并发检测节点：已完成 {completed}/{total}，"
+                            f"队列剩余 {pending.qsize()}"
+                        ))
+                    checkpoint()
+                finally:
+                    pending.task_done()
+        except BaseException as exc:
+            # Probe failures are normal results. Infrastructure failures
+            # (including status/checkpoint I/O) must reach the coordinator.
+            fail(exc)
+
+    started: list[threading.Thread] = []
+    try:
+        count = min(worker_count, total)
+        APP.set_state(last_check_message=f"已将 {total} 个节点加入队列，使用 {count} 个线程并发检测")
+        for index in range(count):
+            if cancel_event.is_set():
+                break
+            thread = threading.Thread(target=worker, name=f"node-test-{index + 1}", daemon=True)
+            thread.start()
+            started.append(thread)
+    except BaseException as exc:
+        fail(exc)
+    finally:
+        # This finite queue has no producers after startup. Joining workers
+        # also handles partial startup and cannot wait on abandoned tasks.
+        for thread in started:
+            thread.join()
+
+    if not cancel_event.is_set():
+        successful = [r for r in results.values() if r["probe_status"] == NODE_STATUS_AVAILABLE]
+        if successful:
+            try:
+                vpn_utils.enrich_ip_info(successful, cancel_event=cancel_event)
+            except Exception as exc:
+                print(f"[test_multiple_nodes] 批量富化 IP 失败: {exc}", flush=True)
+
+    # Compact checkpoints and merge final metadata once, even on cancellation.
+    # If storage is still unavailable, preserve the original worker exception.
+    try:
+        with APP.lock:
+            current_nodes = read_nodes()
+            for node in current_nodes:
+                node_id = str(node.get("id") or "")
+                if node_id in results:
+                    node.update(results[node_id])
+                elif (
+                    cancel_event.is_set()
+                    and node_id in selected_ids
+                    and node.get("probe_status") in (NODE_STATUS_QUEUED, NODE_STATUS_TESTING, NODE_STATUS_NOT_CHECKED)
+                ):
+                    node["probe_status"] = NODE_STATUS_QUEUED
+                    node["probe_message"] = "检测中断，等待重新入队" if errors else "检测被更新节点操作取消，等待重新入队"
+            write_json(NODES_FILE, sort_all_nodes(current_nodes))
+    except Exception as exc:
+        if errors:
+            raise errors[0] from exc
+        raise
+    if errors:
+        raise errors[0]
+    if cancel_event.is_set():
+        APP.set_state(last_check_message="当前测试队列已取消并清空")
+    return list(results.values())

@@ -7,6 +7,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -22,6 +23,8 @@ from .logging_utils import log_to_json
 from .openvpn_config import UnsafeOpenVPNConfig, validate_openvpn_config
 
 _state_writer: Callable[..., None] | None = None
+_proxy_auth_lock = threading.Lock()
+_version_lock = threading.Lock()
 
 
 def configure_state_writer(writer: Callable[..., None]) -> None:
@@ -47,19 +50,34 @@ def upstream_proxy_auth_file() -> str | None:
     username, password = vpn_utils.get_upstream_proxy_auth()
     if username is None:
         return None
+    credentials = f"{username}\n{password or ''}\n".encode("utf-8")
     try:
-        DATA_DIR.mkdir(exist_ok=True, parents=True)
-        UPSTREAM_PROXY_AUTH_FILE.write_text(f"{username}\n{password or ''}\n", encoding="utf-8")
-        try:
-            UPSTREAM_PROXY_AUTH_FILE.chmod(0o600)
-        except OSError:
-            pass
+        with _proxy_auth_lock:
+            target = UPSTREAM_PROXY_AUTH_FILE
+            target.parent.mkdir(exist_ok=True, parents=True)
+            try:
+                if target.read_bytes() == credentials:
+                    if os.name != "nt" and target.stat().st_mode & 0o077:
+                        target.chmod(0o600)
+                    return str(target)
+            except FileNotFoundError:
+                pass
+            # A child process reads this path after Popen returns. Replacing a
+            # closed, private file keeps concurrent readers off partial writes.
+            tmp = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+            try:
+                with tmp:
+                    tmp.write(credentials)
+                os.replace(tmp.name, target)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
         return str(UPSTREAM_PROXY_AUTH_FILE)
     except Exception as exc:
         print(f"[上游代理认证] 写入认证文件失败: {exc}", flush=True)
         return None
 
 _openvpn_version: tuple[int, int] | None = None
+_version_retry_after = 0.0
 
 def split_openvpn_command() -> list[str]:
     try:
@@ -68,18 +86,22 @@ def split_openvpn_command() -> list[str]:
         raise RuntimeError(f"OPENVPN_CMD 配置无法解析: {exc}") from exc
 
 def get_openvpn_version() -> tuple[int, int]:
-    global _openvpn_version
-    if _openvpn_version is not None:
-        return _openvpn_version
-    try:
-        cmd = split_openvpn_command()
-        res = subprocess.run(cmd + ["--version"], capture_output=True, text=True, timeout=2)
-        match = re.search(r"OpenVPN\s+(\d+)\.(\d+)", res.stdout or res.stderr)
-        if match:
-            _openvpn_version = (int(match[1]), int(match[2]))
+    global _openvpn_version, _version_retry_after
+    with _version_lock:
+        if _openvpn_version is not None:
             return _openvpn_version
-    except (OSError, subprocess.SubprocessError):
-        pass
+        if time.monotonic() < _version_retry_after:
+            return (2, 4)
+        try:
+            cmd = split_openvpn_command()
+            res = subprocess.run(cmd + ["--version"], capture_output=True, text=True, timeout=2)
+            match = re.search(r"OpenVPN\s+(\d+)\.(\d+)", res.stdout or res.stderr)
+            if match:
+                _openvpn_version = (int(match[1]), int(match[2]))
+                return _openvpn_version
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _version_retry_after = time.monotonic() + 1.0
     # Preserve the legacy fallback but retry detection after transient failures.
     return (2, 4)
 
@@ -280,9 +302,25 @@ def run_openvpn_until_ready(
         return False, "[错误代码 2001] [ERR_OVPN_CMD_NOT_FOUND] 未找到 openvpn 命令。原因: 系统未安装 openvpn，或 PATH 环境变量不正确。", None
     except OSError as exc:
         return False, f"[错误代码 2002] [ERR_OVPN_START_FAILED] openvpn 启动失败: {exc}。原因: 系统权限不足或配置冲突。", None
-    if on_process_start is not None:
-        on_process_start(process)
+    try:
+        if on_process_start is not None:
+            on_process_start(process)
+        ok, message = _wait_for_startup(process, limit, emit_live_logs, cancel_event)
+    except BaseException:
+        # Callbacks, live status writes and reader startup can all fail after
+        # Popen has succeeded but before ownership transfers to the caller.
+        stop_process(process)
+        raise
+    if not keep_alive or not ok:
+        stop_process(process)
+        return ok, message, None
+    return ok, message, process
 
+
+def _wait_for_startup(
+    process: subprocess.Popen[str], limit: int, emit_live_logs: bool,
+    cancel_event: threading.Event | None,
+) -> tuple[bool, str]:
     lines: queue.Queue[str | None] = queue.Queue()
     startup_done = [False]
     openvpn_logs: list[str] = []
@@ -301,11 +339,11 @@ def run_openvpn_until_ready(
             lines.put(None)
 
     threading.Thread(target=reader, daemon=True).start()
-    started = time.time()
+    started = time.monotonic()
     tail: list[str] = []
     ok = False
     message = "OpenVPN did not complete initialization."
-    while time.time() - started < limit:
+    while time.monotonic() - started < limit:
         if cancel_event is not None and cancel_event.is_set():
             message = "节点测试已取消"
             break
@@ -327,7 +365,7 @@ def run_openvpn_until_ready(
             update_handshake_status(lower)
         if "initialization sequence completed" in lower:
             ok = True
-            message = f"OpenVPN connected in {int((time.time() - started) * 1000)} ms."
+            message = f"OpenVPN connected in {int((time.monotonic() - started) * 1000)} ms."
             break
         if "auth_failed" in lower or "authentication failed" in lower:
             message = "AUTH_FAILED"
@@ -338,6 +376,7 @@ def run_openvpn_until_ready(
     else:
         message = f"OpenVPN timeout after {limit}s."
 
+    startup_done[0] = True
     # Live OpenVPN output is already mirrored into structured logs by Tee.
     # Quiet batch probes still need one explicit bulk write per startup line.
     if not emit_live_logs:
@@ -354,8 +393,4 @@ def run_openvpn_until_ready(
     if not ok and not cancelled:
         err_code, diag_msg = vpn_utils.diagnose_openvpn_failure(tail)
         message = f"[错误代码 {err_code}] {diag_msg} (原始日志尾部: {tail[-1][-100:] if tail else '无'})"
-    startup_done[0] = True
-    if not keep_alive or not ok:
-        stop_process(process)
-        process = None
-    return ok, message, process
+    return ok, message

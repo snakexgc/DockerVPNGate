@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 # Prefer IPv4 resolution to avoid slow AAAA DNS timeouts (e.g. in WSL),
 # but fall back to system default (IPv6) if IPv4 resolution fails.
@@ -79,12 +80,13 @@ from vpngate_app.web_api import create_handler
 
 from vpngate_app.config import (
     API_URL, AUTH_FILE, BLACKLIST_FILE, CHECK_INTERVAL_SECONDS, CONFIG_DIR, DATA_DIR,
-    DEFAULT_MAX_SCAN_ROWS, DEFAULT_NODE_AUTO_RETEST_SECONDS_PER_NODE,
-    DEFAULT_NODE_TEST_WORKERS, DEFAULT_REGION_NODE_LIMIT, INITIAL_CONNECT_TEST_LIMIT,
+    DEFAULT_GLOBAL_NODE_LIMIT, DEFAULT_MAX_SCAN_ROWS, DEFAULT_NODE_AUTO_RETEST_SECONDS_PER_NODE,
+    DEFAULT_NODE_POOL_MODE, DEFAULT_NODE_TEST_WORKERS, DEFAULT_REGION_NODE_LIMIT, INITIAL_CONNECT_TEST_LIMIT,
     INVALID_BACKOFF_SECONDS, LOCAL_PROXY_HOST, MANUAL_TEST_NODE_LIMIT,
-    MAX_NODE_AUTO_RETEST_SECONDS_PER_NODE, MAX_NODE_TEST_WORKERS, MAX_REGION_NODE_LIMIT,
-    MAX_SCAN_ROWS_LIMIT, MIN_NODE_AUTO_RETEST_SECONDS_PER_NODE, MIN_NODE_TEST_WORKERS,
-    MIN_REGION_NODE_LIMIT, MIN_SCAN_ROWS, NODES_FILE,
+    MAX_GLOBAL_NODE_LIMIT, MAX_NODE_AUTO_RETEST_SECONDS_PER_NODE, MAX_NODE_TEST_WORKERS,
+    MAX_REGION_NODE_LIMIT, MAX_SCAN_ROWS_LIMIT, MIN_GLOBAL_NODE_LIMIT,
+    MIN_NODE_AUTO_RETEST_SECONDS_PER_NODE, MIN_NODE_TEST_WORKERS,
+    MIN_REGION_NODE_LIMIT, MIN_SCAN_ROWS, NODE_POOL_MODES, NODES_FILE,
     OPENVPN_AUTH_PASS, OPENVPN_AUTH_USER, OPENVPN_CMD, OPENVPN_TEST_TIMEOUT_SECONDS,
     PROXY_INTERFACES, PROXY_PORTS, ROOT_DIR, STATE_FILE, UI_HOST, UI_PORT,
     UPSTREAM_PROXY_AUTH_FILE, WEB_DIR, env_int,
@@ -92,14 +94,14 @@ from vpngate_app.config import (
 from vpngate_app.logging_io import Tee
 from vpngate_app.logging_utils import log_to_json, read_log_entries
 from vpngate_app.storage import (
-    load_ui_config, read_json, read_nodes, update_ui_config, write_json,
+    cached_node_count, load_ui_config, nodes_revision, read_json, read_nodes, update_ui_config, write_json,
 )
 from vpngate_app.traffic import TrafficMonitor
 from vpngate_app.node_testing import (
     LATENCY_SOURCE, NODE_STATUS_AVAILABLE, NODE_STATUS_NOT_CHECKED, NODE_STATUS_QUEUED,
     NODE_STATUS_TESTING, NODE_STATUS_UNAVAILABLE, NodeTestCancelled, cancel_active_node_tests,
     configure_backend as configure_node_testing, country_matches,
-    batch_probe_statuses,
+    batch_probe_revision, batch_probe_statuses,
     measure_proxy_http_latency, migrate_legacy_node_latencies,
     node_test_is_active, normalized_country_name,
     sort_all_nodes, test_multiple_nodes, test_node_by_id,
@@ -157,7 +159,14 @@ proxy_slots_runtime: list[dict[str, Any]] = [
 last_collector_heartbeat = 0.0
 initial_node_pool_test_done = False
 server_start_time = time.time()
-vpn_operation_lock = threading.Lock()
+# While a batch rewrites the staging file, only the previous verified pool is
+# eligible for failover. Its rows are shared read-only across the five slots.
+maintenance_pool: list[dict[str, Any]] | None = None
+maintenance_failures: dict[str, dict[str, Any]] = {}
+maintenance_error = ""
+exit_check_backoff: dict[str, float] = {}
+EXIT_CHECK_RETRY_SECONDS = 15
+shutdown_requested = threading.Event()
 PENDING_NODE_TEST_RETRY_SECONDS = env_int("PENDING_NODE_TEST_RETRY_SECONDS", 10, 1, 300)
 ACTIVE_PROXY_GOOGLE204_INTERVAL_SECONDS = env_int("ACTIVE_PROXY_GOOGLE204_INTERVAL_SECONDS", 30, 1, 3600)
 ACTIVE_PROXY_GOOGLE204_TIMEOUT_LIMIT = env_int("ACTIVE_PROXY_GOOGLE204_TIMEOUT_LIMIT", 5, 1, 100)
@@ -173,6 +182,22 @@ node_test_pending_queue: queue.Queue[dict[str, Any]] | None = None
 active_node_test_processes: set[subprocess.Popen[str]] = set()
 node_refresh_pending = threading.Event()
 node_test_start_pending = threading.Event()
+
+
+def configured_node_pool(config: dict[str, Any]) -> tuple[str, int]:
+    if config.get("node_pool_mode") == "global":
+        return "global", int(config.get("global_node_limit", DEFAULT_GLOBAL_NODE_LIMIT))
+    return "region", int(config.get("region_node_limit", DEFAULT_REGION_NODE_LIMIT))
+
+
+def node_pool_payload(config: dict[str, Any], region_count: int) -> dict[str, Any]:
+    mode, limit = configured_node_pool(config)
+    return {
+        "node_pool_mode": mode,
+        "region_node_limit": int(config.get("region_node_limit", DEFAULT_REGION_NODE_LIMIT)),
+        "global_node_limit": int(config.get("global_node_limit", DEFAULT_GLOBAL_NODE_LIMIT)),
+        "node_cache_size": limit if mode == "global" else limit * region_count,
+    }
 
 
 def configured_node_test_workers(config: dict[str, Any] | None = None) -> int:
@@ -275,15 +300,16 @@ def setup_slot_policy_routing(index: int) -> None:
     setup_policy_routing(interface, table, 20000 + index)
 
 
-def _stop_proxy_slot_locked(index: int, reason: str = "") -> None:
+def _stop_proxy_slot_locked(index: int, reason: str = "", *, replacing: bool = False) -> None:
     runtime = proxy_slots_runtime[index]
     sample_traffic_slot(index)
     stop_process(runtime.get("process"))
+    proxy_server.invalidate_dns_cache(PROXY_INTERFACES[index])
     cleanup_slot_policy_routing(index)
     runtime.update(
         process=None,
         active_node_id="",
-        connecting=False,
+        connecting=replacing,
         connected_at=0.0,
         latency_ms=0,
         proxy_ok=False,
@@ -291,7 +317,7 @@ def _stop_proxy_slot_locked(index: int, reason: str = "") -> None:
         proxy_latency_ms=0,
         error=reason,
         using_fallback=False,
-        switch_country="",
+        switch_country=runtime.get("switch_country", "") if replacing else "",
         health_failures=0,
         last_google204_check=0.0,
         google204_timeout_failures=0,
@@ -330,16 +356,78 @@ def mutate_cached_node(node_id: str, mutator: Any) -> dict[str, Any] | None:
         return dict(node)
 
 
+def _begin_pool_maintenance() -> list[dict[str, Any]]:
+    global maintenance_pool, maintenance_error
+    maintenance_error = ""
+    wait_for_proxy_connections()
+    with lock:
+        previous = read_nodes()
+        if initial_node_pool_test_done:
+            maintenance_pool = previous
+        return previous
+
+
+def _apply_maintenance_failures(rows: list[dict[str, Any]]) -> bool:
+    """Merge newer live failures before ranking or publishing a batch, under lock."""
+    changed = False
+    for row in rows:
+        failure = maintenance_failures.get(str(row.get("id") or ""))
+        if failure and failure["probed_at"] >= _node_timestamp(row, "probed_at", default=0):
+            if any(row.get(key) != value for key, value in failure.items()):
+                row.update(failure)
+                changed = True
+    return changed
+
+
+def _end_pool_maintenance(completed: bool) -> None:
+    global maintenance_pool
+    with lock:
+        maintenance_pool = None
+        if completed:
+            for runtime in proxy_slots_runtime:
+                runtime["waiting_node_refresh"] = False
+        if maintenance_failures:
+            try:
+                rows = read_nodes()
+                if _apply_maintenance_failures(rows):
+                    write_json(NODES_FILE, sort_all_nodes(rows))
+            finally:
+                maintenance_failures.clear()
+
+
+def _record_node_failure(node_id: str, message: str) -> None:
+    changes = dict(
+        probe_status=NODE_STATUS_UNAVAILABLE, probe_message=message,
+        latency_ms=0, latency_source=LATENCY_SOURCE, probed_at=time.time(),
+    )
+    with lock:
+        if maintenance_pool is not None:
+            maintenance_failures[node_id] = changes
+        else:
+            mutate_cached_node(node_id, lambda row: row.update(changes))
+
+
+def _unavailable_for_retry() -> set[str]:
+    with lock:
+        now = time.monotonic()
+        for node_id, deadline in list(exit_check_backoff.items()):
+            if now >= deadline:
+                del exit_check_backoff[node_id]
+        return maintenance_failures.keys() | exit_check_backoff.keys()
+
+
 def begin_proxy_connection(allow_during_maintenance: bool = False) -> None:
     global active_proxy_connection_operations
     with proxy_connection_condition:
+        if shutdown_requested.is_set():
+            raise RuntimeError("服务正在停止")
         maintenance_pending = (
             maintenance_lock.locked()
             or node_refresh_pending.is_set()
             or node_test_start_pending.is_set()
             or node_test_batch_active
         )
-        if maintenance_pending and not allow_during_maintenance:
+        if maintenance_pending and not (allow_during_maintenance and maintenance_pool is not None):
             raise RuntimeError("节点维护或测试正在运行，请完成后再连接代理")
         active_proxy_connection_operations += 1
 
@@ -396,6 +484,14 @@ def slot_node_falls_back(node: dict[str, Any], preferred_country: str, ip_type: 
     return not node_matches_ip_type(node, ip_type)
 
 
+def verified_available(node: dict[str, Any]) -> bool:
+    return (
+        node.get("probe_status") == NODE_STATUS_AVAILABLE
+        and node.get("latency_source") == LATENCY_SOURCE
+        and parse_int(node.get("latency_ms")) > 0
+    )
+
+
 def slot_candidates(
     index: int,
     country_filter: str = "",
@@ -414,6 +510,7 @@ def slot_candidates(
     if not ip_type:
         ip_type = str(slot_config.get("routing_ip_type") or "all")
     used = used_node_ids(index)
+    excluded = _unavailable_for_retry()
     nodes = read_nodes() if nodes is None else nodes
     used_countries = {
         normalized_country_name(node.get("country"))
@@ -423,9 +520,7 @@ def slot_candidates(
     candidates = []
     for node in nodes:
         node_id = str(node.get("id") or "")
-        if (not allow_used and node_id in used) or node.get("probe_status") != NODE_STATUS_AVAILABLE:
-            continue
-        if node.get("latency_source") != LATENCY_SOURCE or parse_int(node.get("latency_ms")) <= 0:
+        if node_id in excluded or (not allow_used and node_id in used) or not verified_available(node):
             continue
         if not node_matches_ip_type(node, ip_type):
             continue
@@ -537,6 +632,10 @@ def slot_connection_plan(
     return [], build_plan("abnormal", "等待节点池刷新后重新连接")
 
 
+class CandidateChanged(RuntimeError):
+    """Another slot reserved or invalidated a candidate after selection."""
+
+
 def connect_proxy_slot(
     index: int,
     node_id: str,
@@ -563,59 +662,60 @@ def connect_proxy_slot(
     runtime["error"] = ""
     reserved = False
     started_new_process = False
+    switch_country = runtime.get("switch_country", "")
     try:
-        nodes = read_nodes()
-        node = next((item for item in nodes if item.get("id") == node_id), None)
-        if node is None:
-            raise ValueError(f"找不到节点: {node_id}")
-        if not allow_shared and node_id in used_node_ids(index):
-            raise RuntimeError("该节点已被其他代理端口占用，请选择不同节点")
-        if not allow_shared:
-            with lock:
-                reserved_node_slots[node_id] = index
-                reserved = True
-
-        with vpn_operation_lock:
+        # Reserve atomically, then release the global lock before network I/O.
+        # Explicit requests may still select an untested node.
+        with lock:
+            if not update_preference:
+                latest = load_ui_config()["proxy_slots"][index]
+                if not latest.get("enabled", True) or (
+                    latest.get("switch_mode") == "fixed" and latest.get("last_node_id") != node_id
+                ):
+                    raise CandidateChanged("代理配置已更新")
+            nodes = maintenance_pool if maintenance_pool is not None else read_nodes()
+            node = next((item for item in nodes if item.get("id") == node_id), None)
+            if node is None:
+                raise ValueError(f"找不到节点: {node_id}")
+            if not update_preference and (
+                node.get("probe_status") != NODE_STATUS_AVAILABLE or node_id in _unavailable_for_retry()
+            ):
+                raise CandidateChanged("候选节点已不可用或正在等待重试")
+            if node_id in reserved_node_slots:
+                raise CandidateChanged("候选节点正在连接")
             if not allow_shared and node_id in used_node_ids(index):
-                raise RuntimeError("该节点在等待连接期间已被其他代理端口占用")
-            _stop_proxy_slot_locked(index)
-            runtime["connecting"] = True
-            config_path = CONFIG_DIR / f"proxy_{index + 1}.ovpn"
-            CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-            config_path.write_text(str(node.get("config_text") or ""), encoding="utf-8")
-            ok, message, process = run_openvpn_until_ready(
-                str(config_path),
-                keep_alive=True,
-                route_nopull=True,
-                timeout=OPENVPN_TEST_TIMEOUT_SECONDS,
-                dev=PROXY_INTERFACES[index],
-            )
-            if not ok or process is None:
-                mutate_cached_node(
-                    node_id,
-                    lambda current: current.update(
-                        probe_status=NODE_STATUS_UNAVAILABLE,
-                        probe_message=message,
-                        probed_at=time.time(),
-                    ),
-                )
-                raise RuntimeError(message)
-            try:
-                setup_slot_policy_routing(index)
-            except Exception:
-                stop_process(process)
-                raise
-            sample_traffic_slot(index)
-            runtime.update(
-                process=process,
-                active_node_id=node_id,
-                connecting=True,
-                connected_at=time.time(),
-                proxy_ok=False,
-                proxy_ip="-",
-                proxy_latency_ms=0,
-            )
-            started_new_process = True
+                raise CandidateChanged("该节点已被其他代理端口占用，请选择不同节点")
+            reserved_node_slots[node_id] = index
+            reserved = True
+
+        _stop_proxy_slot_locked(index, replacing=True)
+        config_path = CONFIG_DIR / f"proxy_{index + 1}.ovpn"
+        CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+        config_path.write_text(str(node.get("config_text") or ""), encoding="utf-8")
+        ok, message, process = run_openvpn_until_ready(
+            str(config_path),
+            keep_alive=True,
+            route_nopull=True,
+            timeout=OPENVPN_TEST_TIMEOUT_SECONDS,
+            dev=PROXY_INTERFACES[index],
+            cancel_event=shutdown_requested,
+        )
+        if not ok or process is None:
+            if not shutdown_requested.is_set():
+                _record_node_failure(node_id, message)
+            raise RuntimeError(message)
+        try:
+            setup_slot_policy_routing(index)
+        except Exception:
+            stop_process(process)
+            raise
+        proxy_server.invalidate_dns_cache(PROXY_INTERFACES[index])
+        sample_traffic_slot(index)
+        runtime.update(
+            process=process, active_node_id=node_id, connecting=True, connected_at=time.time(),
+            proxy_ok=False, proxy_ip="-", proxy_latency_ms=0,
+        )
+        started_new_process = True
 
         slot_config = load_ui_config()["proxy_slots"][index]
         preferred_country = (
@@ -638,27 +738,26 @@ def connect_proxy_slot(
         )
         health = check_proxy_slot_health(index)
         if not health.get("ok"):
+            # A shared IP lookup outage is not evidence of a bad VPN profile.
+            with lock:
+                exit_check_backoff[node_id] = time.monotonic() + EXIT_CHECK_RETRY_SECONDS
             raise RuntimeError(str(health.get("error") or "出口检测失败"))
         latency_ok, latency, latency_message = measure_proxy_http_latency(index)
         if not latency_ok:
-            mutate_cached_node(
-                node_id,
-                lambda current: current.update(
-                    latency_ms=0,
-                    latency_source=LATENCY_SOURCE,
-                    probe_status=NODE_STATUS_UNAVAILABLE,
-                    probe_message=latency_message,
-                    probed_at=time.time(),
-                ),
-            )
+            _record_node_failure(node_id, latency_message)
             raise RuntimeError(latency_message)
-        mutate_cached_node(
-            node_id,
-            lambda current: current.update(probe_status=NODE_STATUS_AVAILABLE),
-        )
+        with lock:
+            exit_check_backoff.pop(node_id, None)
+            if maintenance_pool is None and node.get("probe_status") != NODE_STATUS_AVAILABLE:
+                mutate_cached_node(node_id, lambda current: current.update(probe_status=NODE_STATUS_AVAILABLE))
 
         def persist_slot_selection(config: dict[str, Any]) -> None:
             persisted_slot = config["proxy_slots"][index]
+            if not update_preference and not persisted_slot.get("enabled", True):
+                raise RuntimeError("已在面板中停用")
+            if (not update_preference and persisted_slot.get("switch_mode") == "fixed"
+                    and persisted_slot.get("last_node_id") != node_id):
+                raise CandidateChanged("固定节点配置已更新")
             if update_preference:
                 persisted_slot["preferred_country"] = str(node.get("country") or "").strip()
             persisted_slot["last_node_id"] = node_id
@@ -689,6 +788,7 @@ def connect_proxy_slot(
     except Exception as exc:
         if started_new_process:
             _stop_proxy_slot_locked(index, str(exc))
+            runtime["switch_country"] = switch_country
         else:
             runtime["connecting"] = False
             runtime["error"] = str(exc)
@@ -845,6 +945,8 @@ def ensure_proxy_slot(
         if fixed_node.get("probe_status") != NODE_STATUS_AVAILABLE:
             proxy_slots_runtime[index]["error"] = "固定节点当前不可用，已停止自动切换"
             return
+        if fixed_node_id in _unavailable_for_retry():
+            return
         if fixed_node_id in used_node_ids(index):
             proxy_slots_runtime[index]["error"] = "固定节点已被其他代理占用"
             return
@@ -896,6 +998,14 @@ def ensure_proxy_slot(
 
     candidates, plan = slot_connection_plan(index, target_country, nodes, ui_config, ip_type)
     if not candidates:
+        with lock:
+            if any(
+                node.get("id") in exit_check_backoff and
+                (not target_country or country_matches(node.get("country"), target_country))
+                for node in nodes
+            ):
+                runtime["error"] = "出口检测暂时失败，稍后重试"
+                return
         # 最终状态：判定为系统异常，等待触发节点重新获取机制后再尝试连接
         runtime["waiting_node_refresh"] = True
         runtime["degraded_retry_at"] = time.time()
@@ -935,6 +1045,11 @@ def ensure_proxy_slot(
                 connect_kwargs["degradation"] = plan
             connect_proxy_slot(index, str(candidate.get("id") or ""), **connect_kwargs)
             return
+        except CandidateChanged as exc:
+            last_error = str(exc)
+            # Recompute against the next snapshot instead of trying a stale
+            # region/priority order or racing another slot's reservation.
+            break
         except Exception as exc:
             last_error = str(exc)
             print(f"[代理 {index + 1}] 节点 {candidate.get('id')} 连接失败: {exc}", flush=True)
@@ -1031,15 +1146,12 @@ def multi_dashboard_state() -> dict[str, Any]:
         "slots": [proxy_slot_payload(index, nodes, config) for index in range(len(PROXY_PORTS))],
         "countries": country_choices,
         "node_count": len(nodes),
-        "region_node_limit": int(config.get("region_node_limit", DEFAULT_REGION_NODE_LIMIT)),
-        "node_cache_size": len(country_choices) * int(
-            config.get("region_node_limit", DEFAULT_REGION_NODE_LIMIT)
-        ),
+        **node_pool_payload(config, len(country_choices)),
         "node_cache_count": len(nodes),
         "fetch_interval_seconds": node_pool_retest_interval_seconds(len(nodes), node_retest_seconds),
         "last_fetch_at": state.get("last_fetch_at", 0),
         "last_fetch_candidate_count": state.get("last_fetch_candidate_count", 0),
-        "available_node_count": sum(1 for node in nodes if node.get("probe_status") == NODE_STATUS_AVAILABLE),
+        "available_node_count": sum(map(verified_available, nodes)),
         "maintenance_running": (
             maintenance_lock.locked()
             or node_refresh_pending.is_set()
@@ -1047,6 +1159,7 @@ def multi_dashboard_state() -> dict[str, Any]:
             or node_test_batch_active
         ),
         "node_test_running": node_test_is_active(),
+        "maintenance_error": maintenance_error,
         "node_test_workers": node_test_workers,
         "max_scan_rows": max_scan_rows,
         "node_auto_retest_seconds_per_node": node_retest_seconds,
@@ -1059,6 +1172,14 @@ def multi_dashboard_state() -> dict[str, Any]:
         "uptime_seconds": int(time.time() - server_start_time),
         "last_check_message": state.get("last_check_message", ""),
     }
+
+
+def public_nodes_revision(index: int) -> tuple[Any, ...]:
+    active = tuple(
+        runtime.get("active_node_id") if slot_process_running(i) else None
+        for i, runtime in enumerate(proxy_slots_runtime)
+    )
+    return index, nodes_revision(), batch_probe_revision(), active
 
 
 def public_nodes_for_slot(index: int) -> list[dict[str, Any]]:
@@ -1132,69 +1253,31 @@ def stage_fetched_node_candidates(
     return sort_all_nodes(list(staged.values()))
 
 
-def merge_node_cache(
-    existing_nodes: list[dict[str, Any]],
-    fetched_nodes: list[dict[str, Any]],
-    capacity: int,
-    active_node_ids: set[str] | None = None,
-    now: float | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Select a per-region pool from an already tested API/cache union."""
-    now = now or time.time()
-    region_limit = max(MIN_REGION_NODE_LIMIT, min(MAX_REGION_NODE_LIMIT, int(capacity)))
-    active_node_ids = {str(node_id) for node_id in (active_node_ids or set()) if node_id}
-    merged_by_id: dict[str, dict[str, Any]] = {}
-    existing_ids: set[str] = set()
+def _select_global_nodes(
+    nodes: list[dict[str, Any]], limit: int, protected_ids: set[str],
+) -> list[dict[str, Any]]:
+    # Offline fixed/active nodes stay reconnectable without using a verified slot.
+    protected = {str(n["id"]) for n in nodes if n.get("active")} | protected_ids
+    available = [n for n in nodes if verified_available(n)]
+    available.sort(key=lambda n: (
+        parse_int(n.get("latency_ms")), -parse_int(n.get("score")), str(n["id"]),
+    ))
+    remaining = limit - sum(str(n["id"]) in protected for n in available)
+    kept = []
+    for node in available:
+        if str(node["id"]) not in protected:
+            if remaining <= 0:
+                continue
+            remaining -= 1
+        kept.append(node)
+    kept.extend(n for n in nodes if str(n["id"]) in protected and not verified_available(n))
+    return kept
 
-    for source in existing_nodes:
-        node_id = str(source.get("id") or "")
-        if not node_id:
-            continue
-        existing_ids.add(node_id)
-        node = dict(source)
-        last_fetched_at = _node_timestamp(node, "last_fetched_at", "fetched_at", default=now)
-        first_fetched_at = _node_timestamp(node, "first_fetched_at", "fetched_at", default=last_fetched_at)
-        node["first_fetched_at"] = first_fetched_at
-        node["last_fetched_at"] = last_fetched_at
-        node["fetched_at"] = last_fetched_at
-        merged_by_id[node_id] = node
 
-    new_count = 0
-    updated_count = 0
-    for source in fetched_nodes:
-        node_id = str(source.get("id") or "")
-        if not node_id:
-            continue
-        node = dict(source)
-        previous = merged_by_id.get(node_id)
-        last_fetched_at = _node_timestamp(node, "last_fetched_at", "fetched_at", default=now)
-        if previous:
-            updated_count += 1
-            for key in NODE_RUNTIME_FIELDS:
-                if key in previous:
-                    node[key] = previous[key]
-            first_fetched_at = _node_timestamp(
-                previous, "first_fetched_at", "fetched_at", default=last_fetched_at
-            )
-        else:
-            new_count += 1
-            first_fetched_at = _node_timestamp(
-                node, "first_fetched_at", "fetched_at", default=last_fetched_at
-            )
-        node["first_fetched_at"] = first_fetched_at
-        node["last_fetched_at"] = last_fetched_at
-        node["fetched_at"] = last_fetched_at
-        merged_by_id[node_id] = node
-
-    merged = list(merged_by_id.values())
-    fetched_ids = {str(node.get("id") or "") for node in fetched_nodes if node.get("id")}
-    existing_ids.update(
-        str(node.get("id") or "") for node in merged if node.get("_pool_origin") == "existing"
-    )
-    tagged_new_ids = {
-        str(node.get("id") or "") for node in merged if node.get("_pool_origin") == "new"
-    }
-    new_ids = tagged_new_ids or (fetched_ids - existing_ids)
+def _select_regional_nodes(
+    merged: list[dict[str, Any]], region_limit: int, active_node_ids: set[str],
+    existing_ids: set[str], new_ids: set[str], now: float,
+) -> tuple[list[dict[str, Any]], int]:
     groups: dict[str, list[dict[str, Any]]] = {}
     for node in merged:
         region = normalized_country_name(node.get("country")) or str(node.get("country_short") or "未知地区")
@@ -1241,7 +1324,8 @@ def merge_node_cache(
         slots_left -= len(selected)
         if slots_left:
             has_available = any(node.get("probe_status") == NODE_STATUS_AVAILABLE for node in region_nodes)
-            fallback = [node for node in selectable if node not in selected]
+            selected_ids.update(str(node.get("id") or "") for node in selected)
+            fallback = [node for node in selectable if str(node.get("id") or "") not in selected_ids]
             fallback.sort(key=lambda node: (
                 # When an entire region failed, rotate in the newly fetched snapshot.
                 (0 if str(node.get("id") or "") in new_ids else 1)
@@ -1270,15 +1354,90 @@ def merge_node_cache(
             slots_left -= len(chosen_residential_fallback)
             selected.extend(fallback[:slots_left])
         kept.extend(protected + selected)
+    return sort_all_nodes(kept), len(groups)
+
+
+def merge_node_cache(
+    existing_nodes: list[dict[str, Any]],
+    fetched_nodes: list[dict[str, Any]],
+    capacity: int,
+    active_node_ids: set[str] | None = None,
+    now: float | None = None,
+    *,
+    mode: str = DEFAULT_NODE_POOL_MODE,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Apply one retention policy to an already tested API/cache union."""
+    now = now or time.time()
+    if mode not in NODE_POOL_MODES:
+        raise ValueError("无效的节点池保留模式")
+    active_node_ids = {str(node_id) for node_id in (active_node_ids or set()) if node_id}
+    merged_by_id: dict[str, dict[str, Any]] = {}
+    existing_ids: set[str] = set()
+
+    for source in existing_nodes:
+        node_id = str(source.get("id") or "")
+        if not node_id:
+            continue
+        existing_ids.add(node_id)
+        node = dict(source)
+        last_fetched_at = _node_timestamp(node, "last_fetched_at", "fetched_at", default=now)
+        first_fetched_at = _node_timestamp(node, "first_fetched_at", "fetched_at", default=last_fetched_at)
+        node["first_fetched_at"] = first_fetched_at
+        node["last_fetched_at"] = last_fetched_at
+        node["fetched_at"] = last_fetched_at
+        merged_by_id[node_id] = node
+
+    for source in fetched_nodes:
+        node_id = str(source.get("id") or "")
+        if not node_id:
+            continue
+        node = dict(source)
+        previous = merged_by_id.get(node_id)
+        last_fetched_at = _node_timestamp(node, "last_fetched_at", "fetched_at", default=now)
+        if previous:
+            for key in NODE_RUNTIME_FIELDS:
+                if key in previous:
+                    node[key] = previous[key]
+            first_fetched_at = _node_timestamp(
+                previous, "first_fetched_at", "fetched_at", default=last_fetched_at
+            )
+        else:
+            first_fetched_at = _node_timestamp(
+                node, "first_fetched_at", "fetched_at", default=last_fetched_at
+            )
+        node["first_fetched_at"] = first_fetched_at
+        node["last_fetched_at"] = last_fetched_at
+        node["fetched_at"] = last_fetched_at
+        merged_by_id[node_id] = node
+
+    merged = list(merged_by_id.values())
+    fetched_ids = {str(node.get("id") or "") for node in fetched_nodes if node.get("id")}
+    existing_ids.update(
+        str(node.get("id") or "") for node in merged if node.get("_pool_origin") == "existing"
+    )
+    tagged_new_ids = {
+        str(node.get("id") or "") for node in merged if node.get("_pool_origin") == "new"
+    }
+    new_ids = tagged_new_ids or (fetched_ids - existing_ids)
+    if mode == "global":
+        limit = max(MIN_GLOBAL_NODE_LIMIT, min(MAX_GLOBAL_NODE_LIMIT, int(capacity)))
+        kept = _select_global_nodes(merged, limit, active_node_ids)
+        region_count = len({normalized_country_name(n.get("country")) for n in kept if n.get("country")})
+    else:
+        limit = max(MIN_REGION_NODE_LIMIT, min(MAX_REGION_NODE_LIMIT, int(capacity)))
+        kept, region_count = _select_regional_nodes(
+            merged, limit, active_node_ids, existing_ids, new_ids, now,
+        )
 
     kept_ids = {str(node.get("id") or "") for node in kept}
     evicted = [node for node in merged if str(node.get("id") or "") not in kept_ids]
     for node in kept:
         node.pop("_pool_origin", None)
     stats = {
-        "capacity": region_limit * len(groups),
-        "region_limit": region_limit,
-        "region_count": len(groups),
+        "capacity": limit if mode == "global" else limit * region_count,
+        "region_limit": limit if mode == "region" else 0,
+        "region_count": region_count,
+        "available_count": sum(map(verified_available, kept)),
         "fetched_count": len(fetched_nodes),
         "new_count": len(new_ids),
         "updated_count": len(fetched_ids & existing_ids),
@@ -1291,18 +1450,44 @@ def merge_node_cache(
         "replaced_old": sum(1 for node in evicted if str(node.get("id") or "") in existing_ids),
         "pool_size": len(kept),
     }
-    return sort_all_nodes(kept), stats
+    return kept, stats
 
 
-def merge_fetched_nodes(fetched: list[dict[str, Any]], capacity: int) -> list[dict[str, Any]]:
+def _store_node_pool(
+    existing: list[dict[str, Any]], fetched: list[dict[str, Any]], config: dict[str, Any],
+    capacity: int | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Select and publish under lock so a reserved or active slot cannot be evicted."""
+    mode, limit = configured_node_pool(config)
+    protected_ids = used_node_ids() | configured_fixed_node_ids(config)
+    if mode == "global":
+        # An interrupted batch must be allowed to finish before its rows compete.
+        protected_ids.update(
+            str(n["id"]) for group in (existing, fetched) for n in group
+            if n.get("id") and node_probe_is_pending(n)
+        )
+    selected, stats = merge_node_cache(
+        existing, fetched, limit if capacity is None else capacity, protected_ids, mode=mode,
+    )
+    if fetched or selected != existing:
+        write_json(NODES_FILE, selected)
+    return selected, stats
+
+
+def _pool_state(config: dict[str, Any], stats: dict[str, int]) -> dict[str, Any]:
+    return {
+        **node_pool_payload(config, stats["region_count"]),
+        "node_cache_size": stats["capacity"],
+        "node_cache_count": stats["pool_size"],
+    }
+
+
+def merge_fetched_nodes(fetched: list[dict[str, Any]], capacity: int | None = None) -> list[dict[str, Any]]:
     with lock:
-        protected_ids = used_node_ids() | configured_fixed_node_ids()
-        merged, stats = merge_node_cache(read_nodes(), fetched, capacity, protected_ids)
-        write_json(NODES_FILE, merged)
+        config = load_ui_config()
+        merged, stats = _store_node_pool(read_nodes(), fetched, config, capacity)
     set_state(
-        region_node_limit=stats["region_limit"],
-        node_cache_size=stats["capacity"],
-        node_cache_count=stats["pool_size"],
+        **_pool_state(config, stats),
         last_fetch_candidate_count=stats["fetched_count"],
         last_cache_new_count=stats["new_count"],
         last_cache_evicted_count=stats["evicted_count"],
@@ -1312,23 +1497,22 @@ def merge_fetched_nodes(fetched: list[dict[str, Any]], capacity: int) -> list[di
     return merged
 
 
-def resize_node_cache(capacity: int) -> dict[str, int]:
+def resize_node_cache(capacity: int | None = None) -> dict[str, int]:
     with lock:
-        protected_ids = used_node_ids() | configured_fixed_node_ids()
-        resized, stats = merge_node_cache(read_nodes(), [], capacity, protected_ids)
-        write_json(NODES_FILE, resized)
-    set_state(
-        region_node_limit=stats["region_limit"],
-        node_cache_size=stats["capacity"],
-        node_cache_count=stats["pool_size"],
-    )
+        config = load_ui_config()
+        _, stats = _store_node_pool(read_nodes(), [], config, capacity)
+    set_state(**_pool_state(config, stats))
     return stats
 
 
-def resize_node_cache_when_idle(capacity: int) -> None:
-    with maintenance_lock:
-        wait_for_proxy_connections()
-        resize_node_cache(capacity)
+def resize_node_cache_when_idle() -> None:
+    try:
+        with maintenance_lock:
+            wait_for_proxy_connections()
+            # A long-running refresh may have outlived several settings changes.
+            resize_node_cache()
+    except Exception as exc:
+        _report_maintenance_error(exc)
 
 
 def node_pool_retest_interval_seconds(
@@ -1337,7 +1521,7 @@ def node_pool_retest_interval_seconds(
 ) -> int:
     if node_count is None:
         try:
-            node_count = len(read_nodes())
+            node_count = cached_node_count()
         except Exception:
             node_count = 0
     return max(1, int(node_count or 0)) * max(1, int(seconds_per_node))
@@ -1377,16 +1561,7 @@ def mark_active_node_unavailable(index: int, message: str, node_id: str = "") ->
     node_id = node_id or str(proxy_slots_runtime[index].get("active_node_id") or "")
     if not node_id:
         return
-    mutate_cached_node(
-        node_id,
-        lambda node: node.update(
-            probe_status=NODE_STATUS_UNAVAILABLE,
-            probe_message=message,
-            latency_ms=0,
-            latency_source=LATENCY_SOURCE,
-            probed_at=time.time(),
-        ),
-    )
+    _record_node_failure(node_id, message)
 
 
 def update_active_node_latency(index: int, latency: int, message: str, node_id: str = "") -> None:
@@ -1397,11 +1572,7 @@ def update_active_node_latency(index: int, latency: int, message: str, node_id: 
     def repair_missing_latency(node: dict[str, Any]) -> bool:
         # Pool latencies must remain from the same batch test so candidates stay
         # comparable. The active slot's live latency only lives in runtime state.
-        if (
-            node.get("probe_status") == NODE_STATUS_AVAILABLE
-            and node.get("latency_source") == LATENCY_SOURCE
-            and parse_int(node.get("latency_ms")) > 0
-        ):
+        if verified_available(node):
             return False
         node.update(
             latency_ms=latency,
@@ -1467,19 +1638,28 @@ def probe_candidate_node_ids(
     return [str(node.get("id")) for node in candidates if node.get("id")]
 
 
+def _tested_nodes_for_commit() -> list[dict[str, Any]]:
+    """Close admission from the old pool under lock. Reservations cover in-flight handshakes."""
+    global maintenance_pool
+    maintenance_pool = None
+    tested = read_nodes()
+    _apply_maintenance_failures(tested)
+    return tested
+
+
 def continue_pending_node_tests(wait: bool = False) -> str:
     global initial_node_pool_test_done
     if not maintenance_lock.acquire(blocking=wait):
         return "节点维护任务正在运行"
+    completed = False
     try:
-        wait_for_proxy_connections()
+        nodes = _begin_pool_maintenance()
         if node_refresh_pending.is_set():
             return "节点更新任务正在等待执行，暂不续测排队节点"
 
         config = load_ui_config()
         worker_count = configured_node_test_workers(config)
         preferred = [str(slot.get("preferred_country") or "") for slot in config["proxy_slots"]]
-        nodes = read_nodes()
         node_ids = probe_candidate_node_ids(nodes, preferred)
         if not node_ids:
             message = "没有需要续测的排队节点"
@@ -1489,14 +1669,15 @@ def continue_pending_node_tests(wait: bool = False) -> str:
             return message
 
         set_state(last_check_message=f"发现 {len(node_ids)} 个排队节点，继续使用 {worker_count} 线程检测...")
-        with vpn_operation_lock:
-            test_multiple_nodes(node_ids, worker_count)
-
-        for index in range(len(PROXY_PORTS)):
-            ensure_proxy_slot(index, allow_during_maintenance=True)
-
-        current_nodes = read_nodes()
-        remaining = pending_probe_count_from_nodes(current_nodes)
+        test_multiple_nodes(node_ids, worker_count)
+        with lock:
+            current_nodes = _tested_nodes_for_commit()
+            remaining = pending_probe_count_from_nodes(current_nodes)
+            config = load_ui_config()
+            if not remaining and config.get("node_pool_mode") == "global":
+                current_nodes, stats = _store_node_pool(current_nodes, [], config)
+                set_state(**_pool_state(config, stats))
+        completed = True
         if remaining:
             message = (
                 f"排队节点续测阶段完成：本轮检测 {len(node_ids)} 个，"
@@ -1504,13 +1685,20 @@ def continue_pending_node_tests(wait: bool = False) -> str:
             )
         else:
             initial_node_pool_test_done = True
-            message = f"排队节点续测完成：{len(current_nodes)} 个节点均已得到检测结果"
+            message = f"排队节点续测完成，本轮检测 {len(node_ids)} 个，当前缓存 {len(current_nodes)} 个节点"
         set_state(last_check_message=message)
         return message
     except NodeTestCancelled:
         message = "排队节点续测已取消，等待更新节点"
         set_state(last_check_message=message)
         return message
+    finally:
+        _release_maintenance(completed)
+
+
+def _release_maintenance(completed: bool) -> None:
+    try:
+        _end_pool_maintenance(completed)
     finally:
         maintenance_lock.release()
 
@@ -1519,15 +1707,14 @@ def multi_maintain_nodes(force: bool = False, wait: bool = False) -> str:
     global last_collector_heartbeat, initial_node_pool_test_done
     if not maintenance_lock.acquire(blocking=wait):
         return "节点维护任务正在运行"
+    completed = False
     try:
-        wait_for_proxy_connections()
+        existing_snapshot = _begin_pool_maintenance()
         last_collector_heartbeat = time.time()
-        with lock:
-            existing_snapshot = read_nodes()
         config = load_ui_config()
         worker_count = configured_node_test_workers(config)
         max_scan_rows = configured_max_scan_rows(config)
-        set_state(last_check_message="正在获取 VPNGate 节点列表；新旧节点全部测试后再按地区更新节点池...")
+        set_state(last_check_message="正在获取 VPNGate 节点列表，新旧节点全部测试后将按当前设置更新节点池...")
         fetched: list[dict[str, Any]] = []
         fetch_error: Exception | None = None
         try:
@@ -1538,7 +1725,6 @@ def multi_maintain_nodes(force: bool = False, wait: bool = False) -> str:
                 raise
             log_to_json("WARNING", "NodePool", f"节点拉取失败，保留本地节点池并继续启动检测: {exc}")
             set_state(last_check_message=f"节点拉取失败，保留 {len(existing_snapshot)} 个本地节点并进行连接测试...")
-        region_limit = int(config.get("region_node_limit", DEFAULT_REGION_NODE_LIMIT))
         staged_refresh = bool(fetched)
         if staged_refresh:
             nodes = stage_fetched_node_candidates(existing_snapshot, fetched)
@@ -1562,33 +1748,33 @@ def multi_maintain_nodes(force: bool = False, wait: bool = False) -> str:
             include_unavailable_backoff=not full_pool_test,
         )
         if node_ids:
-            with vpn_operation_lock:
-                test_multiple_nodes(node_ids, worker_count)
+            test_multiple_nodes(node_ids, worker_count)
         if staged_refresh:
             with lock:
-                protected_ids = used_node_ids() | configured_fixed_node_ids(config)
-                finalized, stats = merge_node_cache([], read_nodes(), region_limit, protected_ids)
-                write_json(NODES_FILE, finalized)
+                config = load_ui_config()
+                current_nodes, stats = _store_node_pool([], _tested_nodes_for_commit(), config)
+                staged_refresh = False
             set_state(
-                region_node_limit=stats["region_limit"],
-                node_cache_size=stats["capacity"],
-                node_cache_count=stats["pool_size"],
+                **_pool_state(config, stats),
                 last_cache_new_count=stats["new_count"],
                 last_cache_evicted_count=stats["evicted_count"],
                 last_cache_evicted_unavailable=stats["evicted_unavailable"],
                 last_cache_evicted_slow=stats["evicted_slow"],
                 last_cache_replaced_old=stats["replaced_old"],
             )
+            policy = (
+                f"{stats['region_count']} 个地区，每地区最多 {stats['region_limit']} 个"
+                if config.get("node_pool_mode") != "global" else f"全局最多保留 {stats['capacity']} 个可用节点"
+            )
             log_to_json(
                 "INFO", "NodePool",
-                f"地区节点池更新完成：{stats['region_count']} 个地区，每地区最多 {region_limit} 个，"
-                f"保留 {stats['pool_size']} 个，替换旧节点 {stats['replaced_old']} 个",
+                f"节点池更新完成，{policy}，检测 {len(node_ids)} 个，保留 {stats['pool_size']} 个，"
+                f"其中可用 {stats['available_count']} 个，替换旧节点 {stats['replaced_old']} 个",
             )
+        else:
+            current_nodes = read_nodes()
         if full_pool_test:
             initial_node_pool_test_done = True
-        for index in range(len(PROXY_PORTS)):
-            ensure_proxy_slot(index, allow_during_maintenance=True)
-        current_nodes = read_nodes()
         remaining = pending_probe_count_from_nodes(current_nodes)
         if remaining:
             message = (
@@ -1597,8 +1783,12 @@ def multi_maintain_nodes(force: bool = False, wait: bool = False) -> str:
             )
         else:
             suffix = f"；API 拉取失败但本地池已保留 ({fetch_error})" if fetch_error else ""
-            message = f"节点维护完成：{len(current_nodes)} 个节点均已由 {worker_count} 个工作线程检测{suffix}"
+            message = (
+                f"节点维护完成，{worker_count} 个工作线程检测了 {len(node_ids)} 个节点，"
+                f"保留 {len(current_nodes)} 个，其中可用 {sum(map(verified_available, current_nodes))} 个{suffix}"
+            )
         set_state(last_check_message=message)
+        completed = True
         return message
     except NodeTestCancelled:
         if 'staged_refresh' in locals() and staged_refresh:
@@ -1613,29 +1803,27 @@ def multi_maintain_nodes(force: bool = False, wait: bool = False) -> str:
                 write_json(NODES_FILE, existing_snapshot)
         raise
     finally:
-        maintenance_lock.release()
+        _release_maintenance(completed)
 
 
 def test_cached_node_pool() -> str:
     if not maintenance_lock.acquire(blocking=False):
         return "节点维护任务正在运行"
+    completed = False
     try:
-        wait_for_proxy_connections()
+        nodes = _begin_pool_maintenance()
         if node_refresh_pending.is_set():
             return "连接测试已让路给更新节点"
         config = load_ui_config()
         worker_count = configured_node_test_workers(config)
-        nodes = read_nodes()
         node_ids = [
             str(node.get("id")) for node in nodes
             if node.get("id")
         ]
         set_state(last_check_message=f"正在测试缓存池连接：共 {len(node_ids)} 个节点，{worker_count} 线程并发执行")
         if node_ids:
-            with vpn_operation_lock:
-                test_multiple_nodes(node_ids, worker_count)
-        for index in range(len(PROXY_PORTS)):
-            ensure_proxy_slot(index, allow_during_maintenance=True)
+            test_multiple_nodes(node_ids, worker_count)
+        completed = True
         current_nodes = read_nodes()
         available = sum(1 for node in current_nodes if node.get("probe_status") == NODE_STATUS_AVAILABLE)
         unavailable = sum(1 for node in current_nodes if node.get("probe_status") == NODE_STATUS_UNAVAILABLE)
@@ -1650,12 +1838,14 @@ def test_cached_node_pool() -> str:
         set_state(last_check_message=message)
         return message
     finally:
-        maintenance_lock.release()
+        _release_maintenance(completed)
 
 
 def _scheduled_node_refresh() -> None:
     try:
         multi_maintain_nodes(True, wait=True)
+    except Exception as exc:
+        _report_maintenance_error(exc)
     finally:
         node_refresh_pending.clear()
 
@@ -1663,6 +1853,8 @@ def _scheduled_node_refresh() -> None:
 def _scheduled_cached_node_test() -> None:
     try:
         test_cached_node_pool()
+    except Exception as exc:
+        _report_maintenance_error(exc)
     finally:
         node_test_start_pending.clear()
 
@@ -1703,8 +1895,6 @@ def run_active_proxy_google204_check(index: int, nodes: list[dict[str, Any]], no
         return
 
     ok, latency, message, timeout_attempts = measure_active_proxy_google204(index)
-    if maintenance_lock.locked() or node_refresh_pending.is_set() or node_test_batch_active:
-        return
     if not proxy_slot_locks[index].acquire(blocking=False):
         return
     try:
@@ -1728,7 +1918,11 @@ def run_active_proxy_google204_check(index: int, nodes: list[dict[str, Any]], no
                 health_failures=0,
                 google204_timeout_failures=0,
             )
-            update_active_node_latency(index, latency, message, node_id)
+            # A batch owns its test results. A live sample cannot turn a
+            # queued/tested staging row into an available connection.
+            with lock:
+                if not maintenance_lock.locked() and not node_test_batch_active:
+                    update_active_node_latency(index, latency, message, node_id)
             return
 
         runtime["proxy_ok"] = False
@@ -1767,6 +1961,17 @@ def run_active_proxy_google204_check(index: int, nodes: list[dict[str, Any]], no
         proxy_slot_locks[index].release()
 
 
+def _report_maintenance_error(exc: Exception) -> None:
+    global maintenance_error
+    maintenance_error = f"节点维护失败: {exc}"
+    print(f"[多代理节点维护] {exc}", flush=True)
+    try:
+        set_state(last_check_message=maintenance_error)
+    except OSError:
+        # Failure to write status must not terminate the scheduler.
+        pass
+
+
 def multi_collector_loop() -> None:
     first_run = True
     while True:
@@ -1783,47 +1988,69 @@ def multi_collector_loop() -> None:
             elif not (node_refresh_pending.is_set() or node_test_start_pending.is_set() or maintenance_lock.locked()):
                 multi_maintain_nodes(force=not first_run)
                 first_run = False
-        except Exception as exc:
-            print(f"[多代理节点维护] {exc}", flush=True)
-            set_state(last_check_message=f"节点维护失败: {exc}")
-        config = load_ui_config()
-        delay = (
-            PENDING_NODE_TEST_RETRY_SECONDS
-            if pending_probe_count()
-            else node_pool_retest_interval_seconds(
-                seconds_per_node=configured_node_retest_seconds(config)
+            config = load_ui_config()
+            delay = (
+                PENDING_NODE_TEST_RETRY_SECONDS
+                if pending_probe_count()
+                else node_pool_retest_interval_seconds(
+                    seconds_per_node=configured_node_retest_seconds(config)
+                )
             )
-        )
+        except Exception as exc:
+            _report_maintenance_error(exc)
+            delay = PENDING_NODE_TEST_RETRY_SECONDS
         time.sleep(delay)
 
 
+def _monitor_slot(index: int, nodes: list[dict[str, Any]], config: dict[str, Any]) -> None:
+    try:
+        runtime = proxy_slots_runtime[index]
+        if shutdown_requested.is_set() or runtime.get("connecting"):
+            return
+        running = slot_process_running(index)
+        if running:
+            generation = runtime.get("connection_generation")
+            checked = runtime.get("last_google204_check")
+            run_active_proxy_google204_check(index, nodes)
+            if runtime.get("connecting") or shutdown_requested.is_set():
+                return
+            if generation != runtime.get("connection_generation") and slot_process_running(index):
+                # A manual switch has already replaced the tunnel while this
+                # check was waiting. Its old configuration must not stop it.
+                return
+            if checked != runtime.get("last_google204_check"):
+                config = load_ui_config()
+        if maintenance_lock.locked() or node_refresh_pending.is_set() or node_test_start_pending.is_set() or node_test_batch_active:
+            # During a batch, keep serving working tunnels. Only disconnected
+            # slots can fail over, using the last committed selection.
+            stable = maintenance_pool
+            if stable is not None and not slot_process_running(index):
+                ensure_proxy_slot(index, stable, load_ui_config(), allow_during_maintenance=True)
+            return
+        if running and not slot_process_running(index):
+            nodes, config = read_nodes(), load_ui_config()
+        ensure_proxy_slot(index, nodes, config)
+    except Exception as exc:
+        print(f"[代理 {index + 1} 守护] {exc}", flush=True)
+
+
 def multi_proxy_monitor() -> None:
-    while True:
-        try:
-            if (
-                maintenance_lock.locked()
-                or node_refresh_pending.is_set()
-                or node_test_start_pending.is_set()
-                or node_test_batch_active
-            ):
-                time.sleep(1)
-                continue
-            nodes = read_nodes()
-            config = load_ui_config()
-            for index in range(len(PROXY_PORTS)):
-                runtime = proxy_slots_runtime[index]
-                if runtime.get("connecting"):
-                    continue
-                was_running = slot_process_running(index)
-                if was_running:
-                    run_active_proxy_google204_check(index, nodes)
-                if was_running and not slot_process_running(index):
-                    # A failed health check may have changed the node status on disk.
-                    nodes = read_nodes()
-                ensure_proxy_slot(index, nodes, config)
-        except Exception as exc:
-            print(f"[多代理守护] {exc}", flush=True)
-        time.sleep(1)
+    # One in-flight job per port. A slow handshake or a second timeout check
+    # must not keep the other four ports from meeting their own deadlines.
+    pending = {}
+    with ThreadPoolExecutor(max_workers=len(PROXY_PORTS), thread_name_prefix="proxy-slot") as workers:
+        while not shutdown_requested.is_set():
+            try:
+                idle = [i for i in range(len(PROXY_PORTS)) if i not in pending or pending[i].done()]
+                if idle:
+                    stable = maintenance_pool
+                    nodes = stable if stable is not None else read_nodes()
+                    config = load_ui_config()
+                    for index in idle:
+                        pending[index] = workers.submit(_monitor_slot, index, nodes, config)
+            except Exception as exc:
+                print(f"[多代理守护] {exc}", flush=True)
+            time.sleep(1)
 
 
 
@@ -1835,11 +2062,16 @@ def main() -> None:
     sys.stderr = tee
     kill_existing_openvpn_processes()
 
-    migrated_latency_records = migrate_legacy_node_latencies()
+    try:
+        migrated_latency_records = migrate_legacy_node_latencies()
+    except (OSError, ValueError) as exc:
+        _report_maintenance_error(exc)
+        migrated_latency_records = 0
     if migrated_latency_records:
         print(f"[节点延时] 已清除 {migrated_latency_records} 条旧入口延时记录，等待 Google 204 隧道重测", flush=True)
 
     def shutdown_handler(signum: int, frame: Any) -> None:
+        shutdown_requested.set()
         print(f"[系统] 收到信号 {signum}，正在关闭 5 个代理隧道...", flush=True)
         stop_all_proxy_slots()
         raise SystemExit(0)
